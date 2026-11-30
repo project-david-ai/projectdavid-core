@@ -142,7 +142,7 @@ class GptOssWireCapture:
     def _native(self, fragments):
         for fragment in fragments:
             index = fragment.get("index", 0)
-            if type(index) is not int or index < 0:
+            if not isinstance(index, int) or isinstance(index, bool) or index < 0:
                 raise ValueError("Invalid GPT-OSS tool call index")
             if fragment.get("type") not in (None, "function"):
                 raise ValueError("Invalid GPT-OSS tool call type")
