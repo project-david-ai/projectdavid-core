@@ -34,6 +34,7 @@ def test_worker_budget_reaches_durable_orchestrator(current_turn):
                 started_at=123,
             )
         ),
+        assert_execution_active=AsyncMock(),
         update_run_fields=AsyncMock(),
         update_run_status=AsyncMock(),
     )
@@ -64,6 +65,9 @@ def test_worker_budget_reaches_durable_orchestrator(current_turn):
     worker.process_conversation = MethodType(
         OrchestratorCore.process_conversation, worker
     )
+    worker._bounded_tool_calls = MethodType(
+        OrchestratorCore._bounded_tool_calls, worker
+    )
     handler = TogetherAIHandler.__new__(TogetherAIHandler)
     handler._get_specific_handler_instance = MagicMock(return_value=worker)
     selector.select_provider.return_value = handler, model
@@ -73,6 +77,7 @@ def test_worker_budget_reaches_durable_orchestrator(current_turn):
     assert "Maximum conversation turns exceeded" in result
     assert len(turns) == (1 if current_turn == 7 else 0)
     if turns:
+        native.assert_execution_active.assert_awaited_with("run_1")
         assert turns[0]["model"] == model
         assert turns[0]["run_id"] == "run_1"
         native.update_run_fields.assert_any_await("run_1", current_turn=8)

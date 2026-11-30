@@ -127,6 +127,7 @@ def test_orchestrator_does_not_dispatch_when_admission_fails(admission_error):
 
     native = SimpleNamespace(
         retrieve_run=AsyncMock(return_value=SimpleNamespace(current_turn=0)),
+        assert_execution_active=AsyncMock(),
         update_run_status=AsyncMock(side_effect=update_status),
         update_run_fields=AsyncMock(),
     )
@@ -153,6 +154,8 @@ def test_orchestrator_does_not_dispatch_when_admission_fails(admission_error):
     events = asyncio.run(invoke())
     orchestrator.stream.assert_not_called()
     assert events and events[-1]["type"] == "error"
+    assert str(admission_error) in events[-1]["content"]
+    native.assert_execution_active.assert_awaited_once_with("run_owner")
     assert native.update_run_status.await_args_list[0].args == (
         "run_owner",
         StatusEnum.in_progress.value,

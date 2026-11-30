@@ -128,7 +128,9 @@ def worker_factory(monkeypatch):
                 current_block=None,
                 accumulated="",
                 assistant_reply="",
+                reasoning_reply="",
                 decision_buffer="",
+                plan_buffer="",
             ),
             "StatusEnum": SimpleNamespace(
                 completed=SimpleNamespace(value="completed"),
@@ -137,7 +139,17 @@ def worker_factory(monkeypatch):
             "is_multimodal": lambda ctx: False,
         },
     )
-    worker_type = type("TogetherDefaultWorker", (), {"stream": stream})
+    update_stream_state = load_method(
+        "engine/orchestrator_core.py",
+        "OrchestratorCore",
+        "_update_stream_state",
+        {},
+    )
+    worker_type = type(
+        "TogetherDefaultWorker",
+        (),
+        {"stream": stream, "_update_stream_state": update_stream_state},
+    )
 
     def make(calls, finish):
         worker = worker_type()

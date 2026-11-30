@@ -46,6 +46,10 @@ class FakeMcpClient:
 class RecordingNativeExec:
     def __init__(self) -> None:
         self.calls: list[tuple[str, object]] = []
+        self.execution_checks: list[str] = []
+
+    async def assert_execution_active(self, run_id):
+        self.execution_checks.append(run_id)
 
     async def create_action(self, **kwargs):
         self.calls.append(("create_action", kwargs))
@@ -282,6 +286,7 @@ def test_router_executes_bound_mcp_tool_inside_existing_action_lifecycle():
     output = asyncio.run(exercise())
 
     assert output == []
+    assert "run_1" in harness._native_exec.execution_checks
 
     assert client.calls == [
         (
@@ -355,6 +360,7 @@ def test_router_marks_action_failed_when_mcp_returns_error():
         ]
 
     assert asyncio.run(exercise()) == []
+    assert "run_1" in harness._native_exec.execution_checks
 
     assert harness._native_exec.calls[-2:] == [
         (
@@ -397,6 +403,7 @@ def test_unbound_tool_still_uses_existing_consumer_handoff():
         ]
 
     output = asyncio.run(exercise())
+    assert "run_1" in harness._native_exec.execution_checks
 
     assert output == [
         {

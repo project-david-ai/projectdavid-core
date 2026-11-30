@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import AsyncGenerator, Optional
@@ -74,6 +75,8 @@ def _delegation_type():
     ast.fix_missing_locations(extracted)
 
     namespace = {
+        "asyncio": asyncio,
+        "aclosing": aclosing,
         "json": json,
         "os": os,
         "LOG": logging.getLogger(__name__),
