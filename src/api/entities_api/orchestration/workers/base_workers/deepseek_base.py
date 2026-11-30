@@ -12,7 +12,6 @@ from typing import Any, AsyncGenerator, Dict, Generator, List, Optional, Union
 
 from dotenv import load_dotenv
 from entities_api.cache.assistant_cache import AssistantCache
-from entities_api.clients.delta_normalizer import DeltaNormalizer
 from projectdavid import StreamEvent
 from projectdavid_common.utilities.logging_service import LoggingUtility
 from projectdavid_common.validation import StatusEnum

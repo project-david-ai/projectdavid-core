@@ -14,7 +14,6 @@ from typing import Any, AsyncGenerator, Dict, Generator, List, Optional, Union
 
 from dotenv import load_dotenv
 from entities_api.cache.assistant_cache import AssistantCache
-from entities_api.clients.delta_normalizer import DeltaNormalizer
 from entities_api.platform_tools.delegated_model_map.delegation_model_map import (
     get_delegated_model,
 )

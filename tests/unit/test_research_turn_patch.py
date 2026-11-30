@@ -9,15 +9,15 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
+import re  # noqa: F401
 import time
 import unittest
-from contextlib import aclosing
+from contextlib import aclosing  # noqa: F401
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
-from urllib.parse import urldefrag
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union  # noqa: F401
+from urllib.parse import urldefrag  # noqa: F401
 
 ROOT = (
     Path(__file__).resolve().parents[2]
