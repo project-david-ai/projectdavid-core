@@ -59,6 +59,9 @@ class DeepSeekBaseWorker(
     # None = unlimited.
     VISION_MAX_IMAGES: Optional[int] = None
 
+    # The recursive Core loop owns research answer persistence and completion.
+    _core_owns_research_output = True
+
     # "legacy" = strip tool_call_id, pass {role: tool, content: ...}
     # "openai" = keep tool_call_id at message level (only use if a concrete
     #            DeepSeek variant is known to tolerate it — V3-0324 does NOT)
@@ -141,6 +144,48 @@ class DeepSeekBaseWorker(
         from src.api.entities_api.clients.dsml_tool_calls import normalise_dsml_calls
 
         return normalise_dsml_calls(text)
+
+    @staticmethod
+    def _merge_legacy_and_structured_calls(legacy, structured):
+        """Keep the Rust parser's calls; recover additional normalized calls.
+
+        The same logical call can arrive via both text and structured events.
+        Match by name and arguments, one-to-one, retaining distinct calls.
+        """
+        from collections import Counter
+
+        def signature(call):
+            return (
+                call["name"],
+                json.dumps(
+                    call.get("arguments", {}),
+                    sort_keys=True,
+                    ensure_ascii=False,
+                ),
+            )
+
+        remaining = Counter(signature(call) for call in legacy)
+        merged = list(legacy)
+        for call in structured:
+            key = signature(call)
+            if remaining[key]:
+                remaining[key] -= 1
+            else:
+                merged.append(call)
+        return merged
+
+    @staticmethod
+    def _legacy_tool_message(calls):
+        """Render recovered calls in the existing text-tool ABI, not OpenAI JSON."""
+        return "\n".join(
+            "<fc>"
+            + json.dumps(
+                {"name": call["name"], "arguments": call["arguments"]},
+                ensure_ascii=False,
+            )
+            + "</fc>"
+            for call in calls
+        )
 
     async def stream(
         self,
@@ -419,9 +464,15 @@ class DeepSeekBaseWorker(
                 stream=True,
             )
 
-            async for chunk in DeltaNormalizer.async_iter_deltas(raw_stream, run_id):
+            structured_tool_calls = []
+            async for chunk in self._provider_deltas(raw_stream, run_id):
                 if stop_event.is_set():
-                    break
+                    raise asyncio.CancelledError()
+
+                if chunk.get("type") == "tool_call" and isinstance(
+                    chunk.get("content"), dict
+                ):
+                    structured_tool_calls.append(chunk["content"])
 
                 self._update_stream_state(chunk, state)
 
@@ -456,8 +507,26 @@ class DeepSeekBaseWorker(
             # provider tool_calls; convert only complete calls to the existing
             # <fc> ABI so routing and legacy split-save remain unchanged.
             state.accumulated = self._normalise_dsml_calls(state.accumulated)
-            tool_calls_batch = self.parse_and_set_function_calls(
+            # Restore the original parser as the primary path. Structured
+            # events are recovery input, not a reason to skip legacy parsing.
+            legacy_calls = self.parse_and_set_function_calls(
                 state.accumulated, state.assistant_reply
+            )
+            structured_calls = self.normalize_structured_function_calls(
+                structured_tool_calls
+            )
+            tool_calls_batch = self._merge_legacy_and_structured_calls(
+                legacy_calls, structured_calls
+            )
+            if tool_calls_batch:
+                self.set_function_call_state(tool_calls_batch)
+                self.set_tool_response_state(True)
+            LOG.info(
+                "RESEARCH_PARSE run=%s legacy=%d structured=%d dispatched=%d",
+                run_id,
+                len(legacy_calls),
+                len(structured_calls),
+                len(tool_calls_batch),
             )
 
             message_to_save = state.accumulated
@@ -465,24 +534,20 @@ class DeepSeekBaseWorker(
 
             if tool_calls_batch:
                 self._tool_queue = tool_calls_batch
+                if self.TOOL_MESSAGE_FORMAT == "legacy":
+                    # Preserve main's raw history for legacy calls. If the
+                    # structured path recovered extra calls, reconstruct valid
+                    # text protocol rather than saving incomplete wire fragments.
+                    if len(tool_calls_batch) != len(legacy_calls):
+                        message_to_save = self._legacy_tool_message(tool_calls_batch)
+                else:
+                    message_to_save = json.dumps(
+                        self._build_tool_structure(tool_calls_batch)
+                    )
                 final_status = StatusEnum.pending_action.value
                 LOG.info(
                     f"🚀[L3 NATIVE MODE] Turn 1 Batch size: {len(tool_calls_batch)}"
                 )
-
-            LOG.info(
-                "▸ FINALIZE CHECK: message_to_save_len=%d | tool_calls_batch_size=%d | accumulated_preview=%r",
-                len(message_to_save or ""),
-                len(tool_calls_batch or []),
-                (message_to_save or "")[:200],
-            )
-
-            LOG.info(
-                "▸ FINALIZE CHECK: message_to_save_len=%d | tool_calls_batch_size=%d | accumulated_preview=%r",
-                len(message_to_save or ""),
-                len(tool_calls_batch or []),
-                (message_to_save or "")[:200],
-            )
 
             # ------------------------------------------------------------------
             # 9b. SPLIT-SAVE — separate chat prose from <fc> tool-call block.
@@ -491,7 +556,10 @@ class DeepSeekBaseWorker(
             # message. This gives the tool response a clean turn to anchor to
             # on the next turn and keeps the chat history readable.
             # ------------------------------------------------------------------
-            if message_to_save:
+            defer_research_final = bool(
+                getattr(self, "_research_output_role", None) and not tool_calls_batch
+            )
+            if message_to_save and not defer_research_final:
                 fc_start = message_to_save.find("<fc>")
 
                 if tool_calls_batch and fc_start > 0:
@@ -518,15 +586,18 @@ class DeepSeekBaseWorker(
                         message_to_save, thread_id, self.assistant_id, run_id
                     )
 
-            await self._native_exec.update_run_status(run_id, final_status)
+            if not defer_research_final:
+                await self._native_exec.update_run_status(run_id, final_status)
 
-            if not tool_calls_batch:
+            if not tool_calls_batch and not defer_research_final:
                 yield json.dumps(
                     {"type": "status", "status": "complete", "run_id": run_id}
                 )
 
         except Exception as exc:
             LOG.error(f"DEBUG: Stream Exception: {exc}")
+            if getattr(self, "_research_output_role", None):
+                raise
             yield json.dumps(
                 {"type": "error", "content": f"Stream error: {exc}", "run_id": run_id}
             )

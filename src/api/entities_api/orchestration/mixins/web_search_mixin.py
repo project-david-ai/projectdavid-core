@@ -387,8 +387,12 @@ class WebSearchMixin:
 
     @staticmethod
     def _is_tool_response_usable(content: Any) -> bool:
-        """Return True only for non-empty string payloads."""
-        return isinstance(content, str) and bool(content.strip())
+        """Explicit retrieval errors are never successful source reads."""
+        return (
+            isinstance(content, str)
+            and bool(content.strip())
+            and not content.lstrip().startswith("❌ ")
+        )
 
     @staticmethod
     def _looks_like_explicit_tool_error(content: str) -> bool:
@@ -630,9 +634,20 @@ class WebSearchMixin:
                     force_refresh=arguments_dict.get("force_refresh", False),
                 )
 
+                if getattr(self, "_research_output_role", None):
+                    await self._native_exec.research_control(
+                        run_id,
+                        operation="retrieval",
+                        url=target_url,
+                        success=self._is_tool_response_usable(raw_content),
+                    )
+
                 if not self._is_tool_response_usable(raw_content):
                     is_soft_failure = True
-                    final_content = "Tool execution returned no readable page content."
+                    final_content = (
+                        "Retrieval failed; this URL is not verified evidence. "
+                        + (raw_content or "No readable page content.")
+                    )
                 else:
                     if target_url not in session["urls_visited"]:
                         session["urls_visited"].add(target_url)

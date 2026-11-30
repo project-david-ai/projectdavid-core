@@ -90,6 +90,8 @@ class AsyncUnifiedInferenceClient:
             self.file_logger.info(f"START STREAM: {model} -> {url}")
 
         chunk_count = 0
+        malformed_frame = False
+        sse_done = False
 
         try:
             # Context manager ensures request cleanup, but keeps connection open in pool
@@ -110,11 +112,17 @@ class AsyncUnifiedInferenceClient:
                     # Optimization: Strip efficiently
                     line = line.strip()
 
-                    if line == "data: [DONE]":
-                        break
-
-                    if line.startswith("data: "):
-                        clean_line = line[6:]
+                    if line.startswith("data:"):
+                        clean_line = line[5:].strip()
+                        if clean_line == "[DONE]":
+                            sse_done = True
+                            # Preserve transport termination independently of the
+                            # provider's optional model-level finish_reason.
+                            yield {
+                                "_projectdavid_sse_done": True,
+                                "malformed_frame": malformed_frame,
+                            }
+                            break
                         try:
                             chunk_data = json.loads(clean_line)
                             chunk_count += 1
@@ -126,7 +134,11 @@ class AsyncUnifiedInferenceClient:
                             yield chunk_data
 
                         except json.JSONDecodeError:
+                            malformed_frame = True
                             continue
+
+                if malformed_frame and not sse_done:
+                    yield {"_projectdavid_sse_malformed": True}
 
         except Exception as e:
             if self.enable_chunk_logging:

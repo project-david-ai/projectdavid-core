@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from typing import Any, AsyncGenerator
 
@@ -199,6 +200,9 @@ class DeltaNormalizer:
         json_depth = 0
         has_emitted_text = False
         xml_tool_buffer = ""
+        last_finish_reason = None
+        sse_done = False
+        malformed_frame = False
 
         pending_tool_calls: dict = defaultdict(
             lambda: {"index": 0, "function": {"name": "", "arguments": ""}}
@@ -210,6 +214,42 @@ class DeltaNormalizer:
             finish_reason = None
 
             if is_dict:
+                if token.get("_projectdavid_sse_malformed") is True:
+                    malformed_frame = True
+                    continue
+                if token.get("_projectdavid_sse_done") is True:
+                    sse_done = True
+                    malformed_frame = malformed_frame or bool(
+                        token.get("malformed_frame")
+                    )
+                    continue
+                if token.get("error"):
+                    error = token["error"]
+                    if not isinstance(error, dict):
+                        error = {"message": str(error)}
+
+                    def safe_detail(value):
+                        text = str(value or "")
+                        text = re.sub(
+                            r"(?i)\bBearer\s+[^\s,;]+", "Bearer [REDACTED]", text
+                        )
+                        text = re.sub(
+                            r"(?i)\b(?:api[_ -]?key|authorization|access[_ -]?token|secret)\s*[:=]\s*[^\s,;]+",
+                            "[REDACTED]",
+                            text,
+                        )
+                        return text[:1000]
+
+                    LOG.error(
+                        "PROVIDER_ERROR run=%s code=%r type=%r message=%r",
+                        run_id,
+                        safe_detail(error.get("code")),
+                        safe_detail(error.get("type")),
+                        safe_detail(error.get("message")),
+                    )
+                    raise RuntimeError(
+                        "Provider returned an error in the inference stream"
+                    )
                 if "done" in token or "message" in token or "response" in token:
                     if "message" in token:
                         delta = token.get("message", {})
@@ -232,6 +272,8 @@ class DeltaNormalizer:
                     finish_reason = getattr(token, "done_reason", "stop")
 
             # 1. Native API fields (reasoning, tool_calls)
+            if finish_reason:
+                last_finish_reason = finish_reason
             if isinstance(delta, dict):
                 r_content = delta.get("reasoning_content") or delta.get("thinking")
                 t_calls = delta.get("tool_calls")
@@ -756,6 +798,33 @@ class DeltaNormalizer:
                     if not yielded_something:
                         break
 
+        # A transport [DONE] is not a model finish_reason. Only use it as a
+        # compatibility fallback when the provider omitted the latter and the
+        # normalizer has no incomplete protocol state. Never override length,
+        # content_filter, error, or another explicit finish reason.
+        effective_finish_reason = last_finish_reason
+        if malformed_frame and effective_finish_reason in (None, "stop", "tool_calls"):
+            effective_finish_reason = "malformed_sse"
+        elif (
+            sse_done
+            and last_finish_reason is None
+            and state == "content"
+            and not buffer
+        ):
+            if not pending_tool_calls:
+                effective_finish_reason = "stop"
+            elif not strict_native_tool_calls:
+                try:
+                    complete = all(
+                        data["function"]["name"].strip()
+                        and isinstance(json.loads(data["function"]["arguments"]), dict)
+                        for data in pending_tool_calls.values()
+                    )
+                except (ValueError, TypeError):
+                    complete = False
+                if complete:
+                    effective_finish_reason = "tool_calls"
+
         # ── Flush pending tool calls ──────────────────────────────────────────
         if pending_tool_calls:
             if strict_native_tool_calls:
@@ -791,3 +860,16 @@ class DeltaNormalizer:
                 yield {"type": "plan", "content": buffer, "run_id": run_id}
             elif state == "content":
                 yield {"type": "content", "content": buffer, "run_id": run_id}
+
+        LOG.info(
+            "PROVIDER_FINISH ▸ reason=%r sse_done=%s effective=%r run=%s",
+            last_finish_reason,
+            sse_done,
+            effective_finish_reason,
+            run_id,
+        )
+        yield {
+            "type": "provider_finish",
+            "reason": effective_finish_reason,
+            "run_id": run_id,
+        }

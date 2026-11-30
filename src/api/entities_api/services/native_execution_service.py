@@ -1,10 +1,15 @@
+import asyncio
+import hashlib
 import json
+import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urldefrag
 
 from projectdavid_common import ValidationInterface
 from projectdavid_common.validation import StatusEnum
 from projectdavid_orm.projectdavid_orm.execution_ledger import (
     ExecutionActor,
+    ExecutionEvent,
     RunDelegation,
     RunExecutionEpoch,
 )
@@ -165,6 +170,7 @@ class NativeExecutionService:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         response_format: str = "text",
+        max_tokens: Optional[int] = None,
     ) -> Any:
         """
         Create an assistant record via AssistantService, bypassing the HTTP SDK.
@@ -190,6 +196,9 @@ class NativeExecutionService:
             kwargs["temperature"] = temperature
         if top_p is not None:
             kwargs["top_p"] = top_p
+
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
 
         req = self.val_interface.AssistantCreate(**kwargs)
         return await run_tracked_sync(self.assistant_svc.create_assistant, req, user_id)
@@ -529,6 +538,230 @@ class NativeExecutionService:
 
     async def retrieve_run(self, run_id: str) -> Any:
         return await run_tracked_sync(self.run_svc.retrieve_run, run_id)
+
+    async def assert_execution_active(self, run_id: str) -> None:
+        """Check durable lineage, never caller-supplied root metadata."""
+
+        def check():
+            with SessionLocal() as db:
+                run = db.get(Run, run_id)
+                epoch = db.execute(
+                    select(RunExecutionEpoch)
+                    .where(RunExecutionEpoch.run_id == run_id)
+                    .order_by(RunExecutionEpoch.epoch_number.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                root = db.get(Run, epoch.root_run_id) if epoch else run
+                return bool(
+                    run
+                    and root
+                    and run.user_id == root.user_id
+                    and str(getattr(run.status, "value", run.status))
+                    not in {"cancelled", "failed", "expired", "completed"}
+                    and str(getattr(root.status, "value", root.status))
+                    not in {"cancelled", "failed", "expired", "completed"}
+                )
+
+        if not await run_tracked_sync(check):
+            raise asyncio.CancelledError("Execution or root is terminal")
+
+    async def cancel_execution_tree(self, run_id: str) -> None:
+        """Cancel this Run and ledger-linked descendants; never cancel ancestors."""
+
+        def cancel():
+            with SessionLocal.begin() as db:
+                origin = db.get(Run, run_id)
+                if origin is None:
+                    return
+                epoch = db.execute(
+                    select(RunExecutionEpoch)
+                    .where(RunExecutionEpoch.run_id == run_id)
+                    .order_by(RunExecutionEpoch.epoch_number.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                ids = {run_id}
+                if epoch and epoch.root_run_id == run_id:
+                    ids.update(
+                        db.execute(
+                            select(RunExecutionEpoch.run_id).where(
+                                RunExecutionEpoch.root_run_id == run_id,
+                                RunExecutionEpoch.owner_user_id == origin.user_id,
+                            )
+                        ).scalars()
+                    )
+                for rid in sorted(ids):
+                    run = db.execute(
+                        select(Run).where(Run.id == rid).with_for_update()
+                    ).scalar_one()
+                    if run.user_id != origin.user_id:
+                        raise RuntimeError("Execution ownership mismatch")
+                    if str(getattr(run.status, "value", run.status)) not in {
+                        "completed",
+                        "failed",
+                        "cancelled",
+                        "expired",
+                    }:
+                        self.run_svc._apply_status_transition(run, StatusEnum.cancelled)
+
+        await run_tracked_sync(cancel)
+
+    async def research_control(
+        self,
+        run_id: str,
+        *,
+        operation="state",
+        tool_name="",
+        arguments=None,
+        call_id=None,
+        url=None,
+        success=False,
+    ):
+        """Atomic tree budgets in the existing ledger, serialized by the root Run.
+
+        Only digests and machine-readable facts enter the ledger. Source text,
+        URLs, prompts and credentials remain in their existing scoped stores.
+        """
+
+        def transact():
+            ledger = ExecutionLedgerService()
+            with SessionLocal.begin() as db:
+                epoch = db.execute(
+                    select(RunExecutionEpoch)
+                    .where(RunExecutionEpoch.run_id == run_id)
+                    .order_by(RunExecutionEpoch.epoch_number.desc())
+                    .limit(1)
+                ).scalar_one()
+                ledger._require_admissible_owner(db, epoch.owner_user_id)
+                root = db.execute(
+                    select(Run).where(Run.id == epoch.root_run_id).with_for_update()
+                ).scalar_one()
+                run = db.get(Run, run_id)
+                if root.user_id != run.user_id or root.user_id != epoch.owner_user_id:
+                    raise RuntimeError("Research lineage ownership mismatch")
+                if any(
+                    str(getattr(r.status, "value", r.status))
+                    in {"cancelled", "failed", "expired", "completed"}
+                    for r in (run, root)
+                ):
+                    return {"cancelled": True}
+                root_epoch = db.execute(
+                    select(RunExecutionEpoch)
+                    .where(RunExecutionEpoch.run_id == root.id)
+                    .order_by(RunExecutionEpoch.epoch_number.desc())
+                    .limit(1)
+                ).scalar_one()
+                rows = list(
+                    db.execute(
+                        select(ExecutionEvent)
+                        .where(
+                            ExecutionEvent.epoch_id == root_epoch.id,
+                            ExecutionEvent.event_type.in_(
+                                (
+                                    "research_tool_admitted",
+                                    "research_retrieval",
+                                    "research_synthesis",
+                                )
+                            ),
+                        )
+                        .order_by(ExecutionEvent.id)
+                    ).scalars()
+                )
+                tools = [e for e in rows if e.event_type == "research_tool_admitted"]
+                retrievals = [e for e in rows if e.event_type == "research_retrieval"]
+                deadline = float(root_epoch.created_at) + 300
+                reason = None
+                if time.time() >= deadline:
+                    reason = "deadline"
+                elif len(tools) >= 80:
+                    reason = "tool_budget"
+                elif len(retrievals) >= 3 and all(
+                    e.details.get("status") == "failed" for e in retrievals[-3:]
+                ):
+                    reason = "unproductive_retrievals"
+                elif any(
+                    e.event_type == "research_synthesis"
+                    and e.details.get("checkpoint_id") == run_id
+                    for e in rows
+                ):
+                    reason = "synthesis"
+                result = {
+                    "cancelled": False,
+                    "closed": bool(reason),
+                    "reason": reason,
+                    "deadline": deadline,
+                    "hard_deadline": deadline + (210 if run_id == root.id else 90),
+                    "evidence": [
+                        e.evidence_sha256
+                        for e in retrievals
+                        if e.details.get("status") == "success"
+                    ],
+                }
+                if operation == "synthesis":
+                    if not any(
+                        e.event_type == "research_synthesis"
+                        and e.details.get("checkpoint_id") == run_id
+                        for e in rows
+                    ):
+                        ledger.append_event(
+                            db,
+                            epoch_id=root_epoch.id,
+                            event_type="research_synthesis",
+                            details={"checkpoint_id": run_id},
+                        )
+                elif operation == "tool":
+                    args = arguments or {}
+                    digest = hashlib.sha256(
+                        json.dumps([tool_name, args], sort_keys=True).encode()
+                    ).hexdigest()
+                    if (
+                        tool_name == "delegate_research_task"
+                        and sum(e.details.get("tool_name") == tool_name for e in tools)
+                        >= 5
+                    ):
+                        reason = "delegation_budget"
+                    if sum(e.evidence_sha256 == digest for e in tools) >= 3:
+                        reason = "retry_budget"
+                    target = args.get("url")
+                    if tool_name == "read_web_page" and isinstance(target, str):
+                        target_hash = hashlib.sha256(
+                            urldefrag(target)[0].encode()
+                        ).hexdigest()
+                        if any(
+                            e.evidence_sha256 == target_hash
+                            and e.details.get("status") == "failed"
+                            for e in retrievals
+                        ):
+                            reason = "inaccessible_url"
+                    result["allowed"] = not bool(reason)
+                    result["reason"] = reason
+                    if not reason:
+                        ledger.append_event(
+                            db,
+                            epoch_id=root_epoch.id,
+                            event_type="research_tool_admitted",
+                            tool_call_id=call_id,
+                            evidence_sha256=digest,
+                            details={"tool_name": tool_name, "checkpoint_id": run_id},
+                        )
+                elif operation == "retrieval":
+                    ledger.append_event(
+                        db,
+                        epoch_id=root_epoch.id,
+                        event_type="research_retrieval",
+                        evidence_sha256=hashlib.sha256(
+                            urldefrag(url)[0].encode()
+                        ).hexdigest(),
+                        details={
+                            "status": "success" if success else "failed",
+                            "checkpoint_id": run_id,
+                        },
+                    )
+                return result
+
+        result = await run_tracked_sync(transact)
+        if result.get("cancelled"):
+            raise asyncio.CancelledError("Research execution is terminal")
+        return result
 
     async def create_thread(self, user_id: str) -> Any:
         import types

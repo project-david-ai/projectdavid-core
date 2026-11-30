@@ -67,6 +67,7 @@ class QwenBaseWorker(
     # Override in subclasses for providers with per-request image caps.
     # None = unlimited (TogetherAI, vLLM).
     # 1    = Hyperbolic (documented hard limit).
+    _core_owns_research_output = True
     VISION_MAX_IMAGES: Optional[int] = None
 
     # Override in subclasses to disable native tool passing for providers
@@ -456,9 +457,9 @@ class QwenBaseWorker(
 
             structured_tool_calls: list[Dict[str, Any]] = []
 
-            async for chunk in DeltaNormalizer.async_iter_deltas(raw_stream, run_id):
+            async for chunk in self._provider_deltas(raw_stream, run_id):
                 if stop_event.is_set():
-                    break
+                    raise asyncio.CancelledError()
                 LOG.debug("PRE_ACCUM chunk: %s", json.dumps(chunk)[:150])
 
                 if chunk.get("type") == "tool_call":
@@ -548,14 +549,18 @@ class QwenBaseWorker(
             # ------------------------------------------------------------------
             # 11. FINALIZE & PERSIST
             # ------------------------------------------------------------------
-            if message_to_save:
+            defer_research_final = bool(
+                getattr(self, "_research_output_role", None) and not tool_calls_batch
+            )
+            if message_to_save and not defer_research_final:
                 await self.finalize_conversation(
                     message_to_save, thread_id, self.assistant_id, run_id
                 )
 
-            await self._native_exec.update_run_status(run_id, final_status)
+            if not defer_research_final:
+                await self._native_exec.update_run_status(run_id, final_status)
 
-            if not tool_calls_batch:
+            if not tool_calls_batch and not defer_research_final:
                 yield json.dumps(
                     {"type": "status", "status": "complete", "run_id": run_id}
                 )

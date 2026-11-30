@@ -16,12 +16,16 @@ Execution ledger:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
 import time
 import uuid
 from abc import ABC, abstractmethod
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Dict, List, Optional, Union
+from urllib.parse import urldefrag
 
 from entities_api.cache.assistant_cache import AssistantCache
 from entities_api.dependencies import get_redis_sync
@@ -662,6 +666,21 @@ class OrchestratorCore(
         self._ledger_actor_id = None
         self.ephemeral_supervisor_id = None
         self._active_run_id = run_id
+        # The context builder resolves the effective role after the provider
+        # has loaded the Assistant. Keep the turn policy request-scoped.
+        self._research_turn_number = None
+        self._research_turn_ceiling = max_turns
+        self._research_turn_state_loaded = False
+        self._research_turn_state_persisted = False
+        self._research_finalizing = False
+        self._research_output_role = None
+        self._research_budget = None
+        self._research_force_synthesis = False
+        self._research_protocol_retries = 0
+        self._research_candidate_text = ""
+        self._research_synthesis_retries = 0
+        self._research_synthesis_retry_pending = False
+        self._research_synthesis_retry_reason = ""
         # Non-secret child-inference reference; do not forward to provider clients.
         provider_key_id = kwargs.pop("provider_key_id", None)
 
@@ -689,6 +708,7 @@ class OrchestratorCore(
                 "started_at",
                 None,
             )
+            self._research_turn_state_loaded = True
 
         except Exception as lifecycle_exc:
             LOG.warning(
@@ -706,8 +726,14 @@ class OrchestratorCore(
         stream_failed = False
 
         try:
-            while turn_count < max_turns:
+            while turn_count < max_turns or self._research_synthesis_retry_pending:
+                await self._native_exec.assert_execution_active(run_id)
+                self._research_synthesis_retry_pending = False
                 turn_count += 1
+                self._research_turn_number = turn_count
+                self._research_turn_state_persisted = False
+                self._research_finalizing = False
+                self._research_output_role = None
 
                 LOG.info(f"ORCHESTRATOR ▸ Turn {turn_count} start " f"[Run: {run_id}]")
 
@@ -733,6 +759,7 @@ class OrchestratorCore(
                         run_id,
                         **fields,
                     )
+                    self._research_turn_state_persisted = True
 
                 except Exception as lifecycle_exc:
                     LOG.warning(
@@ -752,19 +779,66 @@ class OrchestratorCore(
                 # Inference turn
                 # ------------------------------------------------------
 
+                final_content_frames = []
+                final_text_parts = []
                 try:
-                    async for chunk in self.stream(
-                        thread_id=thread_id,
-                        message_id=current_message_id,
-                        run_id=run_id,
-                        assistant_id=assistant_id,
-                        model=model,
-                        force_refresh=(turn_count > 1),
-                        api_key=api_key,
-                        **kwargs,
-                    ):
-                        yield chunk
+                    async with aclosing(
+                        self.stream(
+                            thread_id=thread_id,
+                            message_id=current_message_id,
+                            run_id=run_id,
+                            assistant_id=assistant_id,
+                            model=model,
+                            force_refresh=(turn_count > 1),
+                            api_key=api_key,
+                            **kwargs,
+                        )
+                    ) as provider_stream:
+                        async for chunk in provider_stream:
+                            # Research text from a tool-bearing turn is not a final
+                            # answer. The opted-in adapters leave final persistence
+                            # and completion to this loop.
+                            if (
+                                getattr(self, "_core_owns_research_output", False)
+                                and self._research_output_role
+                            ):
+                                frame = (
+                                    json.loads(chunk)
+                                    if isinstance(chunk, str)
+                                    else (
+                                        chunk.model_dump()
+                                        if hasattr(chunk, "model_dump")
+                                        else chunk
+                                    )
+                                )
+                                if isinstance(frame, dict):
+                                    kind = frame.get("type")
+                                    if kind == "content":
+                                        content = frame.get("content")
+                                        if isinstance(content, str):
+                                            final_text_parts.append(content)
+                                            final_content_frames.append(chunk)
+                                        continue
+                                    if kind in ("error", "failed") or (
+                                        kind == "status"
+                                        and frame.get("status") in ("failed", "error")
+                                    ):
+                                        raise RuntimeError(
+                                            "Research provider stream failed"
+                                        )
+                                    if kind == "status" and frame.get("status") in (
+                                        "complete",
+                                        "completed",
+                                    ):
+                                        continue
+                            yield chunk
 
+                except TimeoutError:
+                    if self._research_output_role and not self._research_finalizing:
+                        self._research_force_synthesis = True
+                        current_message_id = None
+                        continue
+                    raise RuntimeError("Research synthesis deadline exceeded")
                 except Exception as stream_exc:
                     LOG.error(
                         "ORCHESTRATOR ▸ Turn %s stream failed: %s",
@@ -807,6 +881,157 @@ class OrchestratorCore(
                 # ------------------------------------------------------
 
                 batch: List[Dict] = self.get_function_call_state()
+
+                if self._research_finalizing and batch:
+                    # Legacy/text providers can still emit tool requests even
+                    # without schemas. Never dispatch them during synthesis.
+                    LOG.warning(
+                        "RESEARCH_BUDGET ▸ synthesis emitted %d tool request(s); rejecting",
+                        len(batch),
+                    )
+                    for call in batch:
+                        call_id = call.get("id")
+                        if not call_id:
+                            continue
+                        await self._native_exec.submit_tool_output(
+                            thread_id=thread_id,
+                            assistant_id=self.assistant_id,
+                            tool_call_id=call_id,
+                            content="Research is closed; tools are unavailable in synthesis.",
+                            is_error=True,
+                        )
+                    if self._schedule_research_synthesis_retry(
+                        run_id,
+                        "tool_requests",
+                        "The last response contained tool requests. Tools remain closed. "
+                        "Return the actual report as plain text, without a scratchpad write.",
+                    ):
+                        current_message_id = None
+                        continue
+                    raise RuntimeError(
+                        "Research synthesis returned tool requests instead of a final answer"
+                    )
+
+                if (
+                    not batch
+                    and getattr(self, "_core_owns_research_output", False)
+                    and self._research_output_role
+                ):
+                    final_text = "".join(final_text_parts)
+                    if not self._research_finalizing:
+                        evidence = await self._native_exec.research_control(run_id)
+                        # A plan or commentary is not a final research result.
+                        # In particular, no parsed calls + nonempty text must
+                        # not close the tool phase before any source is read.
+                        if not final_text.strip() or not evidence.get("evidence"):
+                            self._research_protocol_retries += 1
+                            LOG.warning(
+                                "RESEARCH_RECOVERY run=%s role=%s turn=%s evidence=%d retry=%d",
+                                run_id,
+                                self._research_output_role,
+                                turn_count,
+                                len(evidence.get("evidence") or []),
+                                self._research_protocol_retries,
+                            )
+                            if self._research_protocol_retries > 2:
+                                raise RuntimeError(
+                                    "Research made no usable progress after two recovery attempts"
+                                )
+                        else:
+                            self._research_candidate_text = final_text
+                            self._research_force_synthesis = True
+                        current_message_id = None
+                        continue
+                    LOG.info(
+                        "RESEARCH_OUTPUT ▸ role=%s turn=%s synthesis=%s chars=%s",
+                        self._research_output_role,
+                        turn_count,
+                        self._research_finalizing,
+                        len(final_text.strip()),
+                    )
+                    if not final_text.strip():
+                        raise RuntimeError("Research ended without final answer text")
+                    # Do not accept literal protocol blocks as an answer.
+                    if any(
+                        tag in final_text.lower()
+                        for tag in (
+                            "<fc>",
+                            "</fc>",
+                            "<think>",
+                            "</think>",
+                            "<plan>",
+                            "</plan>",
+                        )
+                    ):
+                        raise RuntimeError(
+                            "Research final answer contains protocol markup"
+                        )
+                    await self._native_exec.assert_execution_active(run_id)
+                    evidence = await self._native_exec.research_control(run_id)
+                    urls = re.findall(r"https?://[^\s<>\[\]()]+", final_text)
+                    urls = [url.rstrip(".,;:") for url in urls]
+                    if not evidence["evidence"]:
+                        raise RuntimeError(
+                            "Research synthesis has no citations to retrieved evidence"
+                        )
+                    if not urls:
+                        if self._schedule_research_synthesis_retry(
+                            run_id,
+                            "missing_citations",
+                            "The last report did not cite retrieved evidence. Include source URLs "
+                            "from pages actually read, or state which findings could not be verified.",
+                        ):
+                            self._research_candidate_text = final_text
+                            current_message_id = None
+                            continue
+                        raise RuntimeError(
+                            "Research synthesis has no citations to retrieved evidence"
+                        )
+                    unsupported = [
+                        url
+                        for url in urls
+                        if hashlib.sha256(urldefrag(url)[0].encode()).hexdigest()
+                        not in evidence["evidence"]
+                    ]
+                    if unsupported:
+                        if self._schedule_research_synthesis_retry(
+                            run_id,
+                            "unsupported_citations",
+                            "The last report cited URLs not registered as successful retrievals. "
+                            "Remove those citations and any claims that depend on them. "
+                            "Describe failed retrievals without URL strings. Rejected URLs (data): "
+                            + json.dumps(
+                                list(dict.fromkeys(unsupported))[:20],
+                                ensure_ascii=False,
+                            )[:4000],
+                        ):
+                            self._research_candidate_text = final_text
+                            current_message_id = None
+                            continue
+                        raise RuntimeError(
+                            "Research synthesis cites a URL that was not successfully retrieved"
+                        )
+                    if re.match(
+                        r"\s*(I'll|I will|Let me|I am going to|I'm going to)\b",
+                        final_text,
+                        re.I,
+                    ):
+                        raise RuntimeError(
+                            "Research synthesis contains progress commentary instead of an answer"
+                        )
+                    await self.finalize_conversation(
+                        final_text, thread_id, self.assistant_id, run_id
+                    )
+                    await self._native_exec.update_run_status(
+                        run_id, StatusEnum.completed.value
+                    )
+                    clean_exit = True
+                    for frame in final_content_frames:
+                        yield frame
+                    yield json.dumps(
+                        {"type": "status", "status": "complete", "run_id": run_id}
+                    )
+                    break
 
                 if not batch:
                     LOG.info(
@@ -879,19 +1104,22 @@ class OrchestratorCore(
                 # Execute the tool batch
                 # ------------------------------------------------------
 
-                async for chunk in self.process_tool_calls(
-                    thread_id=thread_id,
-                    scratch_pad_thread=self._scratch_pad_thread,
-                    run_id=run_id,
-                    assistant_id=self.assistant_id,
-                    tool_call_id=self._current_tool_call_id,
-                    model=model,
-                    api_key=api_key,
-                    provider_key_id=provider_key_id,
-                    project_david_api_key=kwargs.get("project_david_api_key"),
-                    decision=self._decision_payload,
-                ):
-                    yield chunk
+                async with aclosing(
+                    self._bounded_tool_calls(
+                        thread_id=thread_id,
+                        scratch_pad_thread=self._scratch_pad_thread,
+                        run_id=run_id,
+                        assistant_id=self.assistant_id,
+                        tool_call_id=self._current_tool_call_id,
+                        model=model,
+                        api_key=api_key,
+                        provider_key_id=provider_key_id,
+                        project_david_api_key=kwargs.get("project_david_api_key"),
+                        decision=self._decision_payload,
+                    )
+                ) as tool_stream:
+                    async for chunk in tool_stream:
+                        yield chunk
 
                 # ------------------------------------------------------
                 # Decide whether to return control to the SDK
@@ -913,6 +1141,8 @@ class OrchestratorCore(
                     turn_count,
                 )
 
+                if self._research_output_role:
+                    self._research_protocol_retries = 0
                 await asyncio.sleep(0.5)
 
                 current_message_id = None
@@ -961,6 +1191,17 @@ class OrchestratorCore(
         # --------------------------------------------------------------
         # Outer exception guard
         # --------------------------------------------------------------
+
+        except (asyncio.CancelledError, GeneratorExit):
+            # A closed consumer is not a successful execution. Preserve already
+            # terminal Runs; stop ledger-linked descendants before unwinding.
+            try:
+                await self._native_exec.cancel_execution_tree(run_id)
+            except Exception:
+                LOG.exception(
+                    "ORCHESTRATOR ▸ Cancellation persistence failed: %s", run_id
+                )
+            raise
 
         except Exception as exc:
             LOG.error(
@@ -1076,9 +1317,67 @@ class OrchestratorCore(
             self._ledger_epoch_id = None
             self._ledger_actor_id = None
             self._active_run_id = None
+            self._research_turn_number = None
+            self._research_turn_ceiling = None
+            self._research_turn_state_loaded = False
+            self._research_turn_state_persisted = False
+            self._research_finalizing = False
+            self._research_output_role = None
+            self._research_budget = None
+            self._research_synthesis_retry_pending = False
+            self._research_synthesis_retry_reason = ""
+            self._research_synthesis_retries = 0
+
+    def _schedule_research_synthesis_retry(self, run_id, code, instruction):
+        """One correction-only inference, never another tool or a deadline extension."""
+        budget = self._research_budget
+        if (
+            not self._research_finalizing
+            or not self._research_output_role
+            or self._research_synthesis_retries >= 1
+            or not budget
+            or time.time() >= budget["hard_deadline"]
+        ):
+            return False
+        self._research_synthesis_retries += 1
+        self._research_synthesis_retry_pending = True
+        self._research_synthesis_retry_reason = instruction
+        self._research_force_synthesis = True
+        LOG.warning(
+            "RESEARCH_SYNTHESIS_RETRY run=%s role=%s reason=%s",
+            run_id,
+            self._research_output_role,
+            code,
+        )
+        return True
+
+    async def _bounded_tool_calls(self, **kwargs):
+        from contextlib import aclosing
+
+        budget = self._research_budget
+        # Workers may synthesize for 90 seconds after research closes; the
+        # root retains a separate 120-second synthesis reservation.
+        deadline = (
+            (
+                budget["deadline"]
+                + (90 if self._research_output_role == "supervisor" else 0)
+            )
+            if budget
+            else None
+        )
+        try:
+            async with asyncio.timeout(
+                max(0, deadline - time.time()) if deadline else None
+            ):
+                async with aclosing(self.process_tool_calls(**kwargs)) as execution:
+                    async for chunk in execution:
+                        yield chunk
+        except TimeoutError:
+            if not budget:
+                raise
+            self._research_force_synthesis = True
 
             LOG.info(
-                "ORCHESTRATOR ▸ Identity restored to %s. "
-                "Request-scoped supervisor state cleared.",
-                _original_assistant_id,
+                "RESEARCH_BUDGET ▸ tool deadline reached; forcing synthesis run=%s",
+                kwargs.get("run_id"),
             )

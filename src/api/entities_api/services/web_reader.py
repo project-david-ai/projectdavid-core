@@ -78,6 +78,8 @@ class UniversalWebReader:
 
         # 3. Process & Chunk
         clean_text = content.strip()
+        if clean_text.startswith("❌ "):
+            return clean_text
         if not clean_text or len(clean_text) < 50:
             # Fallback check for empty responses
             return "❌ Error: The browser service returned no content. The site might be blocking headless access."
@@ -214,7 +216,14 @@ class UniversalWebReader:
                 await page.route("**/*", lambda route: self._handle_route(route))
 
                 # Navigate with a generous timeout for the container communication
-                await page.goto(url, timeout=60000, wait_until="domcontentloaded")
+                response = await page.goto(
+                    url, timeout=60000, wait_until="domcontentloaded"
+                )
+                if response is None:
+                    return "❌ Error: Navigation returned no HTTP response."
+                if not 200 <= response.status < 300:
+                    logger.warning("Page navigation failed: HTTP %s", response.status)
+                    return f"❌ Error: Page navigation returned HTTP {response.status}."
 
                 # Handle "Hydration" (wait for body to actually populate)
                 try:
@@ -238,6 +247,16 @@ class UniversalWebReader:
                     }
                 }"""
                 )
+
+                # Some challenge/error pages return HTTP 200. Use only narrow
+                # document-title indicators, not matches in article bodies.
+                title = metadata["title"].strip()
+                if re.fullmatch(
+                    r"(?:error\s*404|404(?:\s*[-:]?\s*not found)?|page not found|not found|access denied|forbidden|just a moment[.!…]*|checking your browser)(?:\s*[|–—-]\s*.*)?",
+                    title,
+                    flags=re.IGNORECASE,
+                ):
+                    return "❌ Error: Page returned an error or browser challenge document."
 
                 # 2. Transform YouTube Iframes into Markdown-friendly Link-Images
                 # html2text converts <a href="..."><img src="..." /></a> into [![Alt](img)](link)
@@ -295,10 +314,13 @@ class UniversalWebReader:
 
             except Exception as e:
                 logger.error(f"Remote Browser Error: {e}")
-                return f"Error reading page via browser service: {e}"
+                return "❌ Error: Browser service failed to retrieve the page."
             finally:
                 if browser:
-                    await browser.close()
+                    try:
+                        await browser.close()
+                    except Exception:
+                        logger.warning("Browser cleanup failed", exc_info=True)
 
     async def _handle_route(self, route):
         """Block binary images, fonts, and media downloads to speed up scraping."""

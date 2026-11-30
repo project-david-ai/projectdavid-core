@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import threading
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import Any, AsyncGenerator, Callable, Dict, Optional
 
 import httpx
@@ -188,25 +188,54 @@ class DelegationMixin:
     ) -> AsyncGenerator[Any, None]:
         queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
+        stopped = threading.Event()
+
+        def deliver(item):
+            if not stopped.is_set():
+                queue.put_nowait(item)
+
+        def publish(item):
+            if not stopped.is_set():
+                try:
+                    loop.call_soon_threadsafe(deliver, item)
+                except RuntimeError:
+                    stopped.set()  # consumer event loop already closed
 
         def producer():
+            generator = None
             try:
-                for item in generator_func(*args, **kwargs):
-                    loop.call_soon_threadsafe(queue.put_nowait, item)
-                loop.call_soon_threadsafe(queue.put_nowait, None)
-            except Exception as e:
-                LOG.error(f"[THREAD-ERR] {e}")
-                loop.call_soon_threadsafe(queue.put_nowait, e)
+                generator = iter(generator_func(*args, **kwargs))
+                while not stopped.is_set():
+                    try:
+                        item = next(generator)
+                    except StopIteration:
+                        break
+                    publish(item)
+            except Exception as exc:
+                if not stopped.is_set():
+                    LOG.error("[THREAD-ERR] %s", exc)
+                    publish(exc)
+            finally:
+                # Close on the owning thread, never while next() is executing.
+                close = getattr(generator, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:
+                        LOG.exception("[DELEGATE] Worker iterator cleanup failed")
+                publish(None)
 
         threading.Thread(target=producer, daemon=True).start()
-
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            if isinstance(item, Exception):
-                raise item
-            yield item
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            stopped.set()
 
     # ------------------------------------------------------------------
     # HELPER: Poll run status until terminal (Retained for other tasks)
@@ -538,18 +567,17 @@ class DelegationMixin:
             prompt = (
                 f"TASK: {args.get('task')}\n"
                 f"REQ: {args.get('requirements')}\n\n"
-                f" MANDATORY EXECUTION RULES  NO EXCEPTIONS:\n"
-                f"1. Your FIRST action MUST be tool calls: fire `read_scratchpad()` "
-                f"AND `perform_web_search()` simultaneously. Do NOT reason first.\n"
-                f"2. Your training knowledge is NOT an acceptable source. "
-                f"Every fact MUST come from a live URL retrieved in this session.\n"
-                f"3. You MUST call `append_scratchpad` with your verified result "
-                f"BEFORE sending any text reply.\n"
-                f"4. A  [VERIFIED] entry requires an exact value AND a live source URL. "
-                f"No URL = no verification = task failure.\n"
-                f"5. Sending a confirmation without having called `append_scratchpad` "
-                f"means you have failed. The supervisor cannot see your text  "
-                f"only the scratchpad."
+                "Follow your research worker instructions. Read existing shared "
+                "research notes before duplicating work. Use targeted searches "
+                "and inspect retrieved pages to establish evidence. Do not invent "
+                "URLs, citations, or facts. Append supported findings with source "
+                "URLs and clearly identify unresolved questions or retrieval "
+                "failures. A failed retrieval is not evidence that a claim is "
+                "false. Return a concise final report of the findings and gaps, "
+                "including partial findings when full verification is impossible. "
+                "Stop when the task is sufficiently answered or further research "
+                "is unlikely to add useful evidence. Once you issue your final "
+                "report, do not call more tools."
             )
 
             msg = await self.create_ephemeral_message(
@@ -620,194 +648,199 @@ class DelegationMixin:
             passed_guard1 = 0
             passed_guard2 = 0
 
-            async for event in self._stream_sync_generator(
-                sync_stream.stream_events,
-                model=inference_model,
-            ):
-                raw_event_count += 1
-                event_type = type(event).__name__
-
-                LOG.debug(
-                    "[WORKER EVENT] event=%s type=%s",
-                    raw_event_count,
-                    event_type,
+            async with aclosing(
+                self._stream_sync_generator(
+                    sync_stream.stream_events,
+                    model=inference_model,
                 )
+            ) as worker_stream:
+                async for event in worker_stream:
+                    raw_event_count += 1
+                    event_type = type(event).__name__
 
-                #  INTERCEPT: ScratchpadEvent
-                if isinstance(event, ScratchpadEvent):
-                    LOG.critical(
-                        " [WORKER SCRATCHPAD EVENT] Action: %s | State: %s | Entry: %s",
-                        event.operation,
-                        event.state,
-                        event.entry,
+                    LOG.debug(
+                        "[WORKER EVENT] event=%s type=%s",
+                        raw_event_count,
+                        event_type,
                     )
 
-                    payload = {
-                        "type": "scratchpad_status",
-                        "run_id": run_id,
-                        "operation": event.operation,
-                        "state": event.state,
-                        "origin": "research_worker",
-                    }
-                    if event.tool is not None:
-                        payload["tool"] = event.tool
-                    if event.activity is not None:
-                        payload["activity"] = event.activity
-                    if event.assistant_id is not None:
-                        payload["assistant_id"] = event.assistant_id
-                    entry_val = event.entry or event.content or ""
-                    if entry_val:
-                        payload["entry"] = entry_val
+                    #  INTERCEPT: ScratchpadEvent
+                    if isinstance(event, ScratchpadEvent):
+                        LOG.critical(
+                            " [WORKER SCRATCHPAD EVENT] Action: %s | State: %s | Entry: %s",
+                            event.operation,
+                            event.state,
+                            event.entry,
+                        )
 
-                    yield json.dumps(payload)
-                    continue
-
-                # ----------------------------------------
-                # INTERCEPT: WebStatusEvent
-                #
-                # The delegated worker runs through its own
-                # Project David SDK stream. Relay its web
-                # lifecycle events back onto the parent run
-                # so the caller's SDK can observe them.
-                # ----------------------------------------
-                if isinstance(event, WebStatusEvent):
-                    payload = {
-                        "type": "web_status",
-                        "run_id": run_id,
-                        "status": event.status,
-                    }
-
-                    if event.message is not None:
-                        payload["message"] = event.message
-
-                    if event.tool is not None:
-                        payload["tool"] = event.tool
-
-                    # Preserve nested delegation provenance; older SDK events
-                    # fall back to the actual immediate child Run identity.
-                    payload["origin_run_id"] = (
-                        getattr(event, "origin_run_id", None) or ephemeral_run.id
-                    )
-                    for field in ("tool_call_id", "url", "favicon"):
-                        value = getattr(event, field, None)
-                        if value is not None:
-                            payload[field] = value
-
-                    yield json.dumps(payload)
-                    continue
-
-                #  GUARD 1: Status Events
-                guard1_triggered = (
-                    hasattr(event, "tool")
-                    or hasattr(event, "status")
-                    or getattr(event, "type", "") == "status"
-                )
-                if guard1_triggered:
-                    # ---> CATCH INSTANT FAILURE AND READ DB ERROR <---
-                    if getattr(event, "status", None) == "failed":
-                        execution_had_error = True
-
-                        event_message = getattr(event, "message", None)
-                        if (
-                            event_message
-                            and str(event_message).strip().lower() != "none"
-                        ):
-                            worker_failure_reason = str(event_message)
-
-                        try:
-                            failed_run_obj = await self._native_exec.retrieve_run(
-                                ephemeral_run.id
-                            )
-
-                            last_err = getattr(
-                                failed_run_obj,
-                                "last_error",
-                                None,
-                            )
-
-                            if hasattr(last_err, "model_dump"):
-                                last_err = last_err.model_dump()
-
-                            if last_err:
-                                worker_failure_reason = str(last_err)
-
-                            LOG.critical(
-                                "FATAL RUN ERROR: worker=%s reason=%s",
-                                ephemeral_worker.id,
-                                worker_failure_reason,
-                            )
-
-                        except Exception as lifecycle_exc:
-                            LOG.critical(
-                                "Failed retrieving worker failure state: %s",
-                                lifecycle_exc,
-                            )
-
-                        if not worker_failure_reason:
-                            worker_failure_reason = (
-                                "Delegated worker inference stream failed."
-                            )
-                    continue
-                passed_guard1 += 1
-
-                #  GUARD 2: Tool Call Payload
-                guard2_triggered = getattr(event, "tool_calls", None) or getattr(
-                    event, "function_call", None
-                )
-                if guard2_triggered:
-                    tool_calls = getattr(event, "tool_calls", [])
-                    tc_list = (
-                        tool_calls if isinstance(tool_calls, list) else [tool_calls]
-                    )
-                    for tc in tc_list:
-                        func = getattr(tc, "function", None)
-                        if func:
-                            name = getattr(func, "name", "unknown")
-                            args = getattr(func, "arguments", "")
-                            LOG.critical(
-                                "[WORKER EXECUTES TOOL] Worker %s called: %s | Args: %s",
-                                ephemeral_worker.id,
-                                name,
-                                args,
-                            )
-                    continue
-                passed_guard2 += 1
-
-                # Typed SDK events are the authority: ReasoningEvent also has
-                # a content attribute and must never be relabelled as prose.
-                if isinstance(event, ReasoningEvent):
-                    chunk_reasoning = getattr(event, "reasoning", None) or event.content
-                else:
-                    chunk_reasoning = None
-
-                if chunk_reasoning:
-                    yield json.dumps(
-                        {
-                            "stream_type": "delegation",
-                            "chunk": {
-                                "type": "reasoning",
-                                "content": chunk_reasoning,
-                                "run_id": run_id,
-                            },
+                        payload = {
+                            "type": "scratchpad_status",
+                            "run_id": run_id,
+                            "operation": event.operation,
+                            "state": event.state,
+                            "origin": "research_worker",
                         }
-                    )
+                        if event.tool is not None:
+                            payload["tool"] = event.tool
+                        if event.activity is not None:
+                            payload["activity"] = event.activity
+                        if event.assistant_id is not None:
+                            payload["assistant_id"] = event.assistant_id
+                        entry_val = event.entry or event.content or ""
+                        if entry_val:
+                            payload["entry"] = entry_val
 
-                if not isinstance(event, ContentEvent):
-                    continue
-                chunk_content = event.content
-                if chunk_content and isinstance(chunk_content, str):
-                    captured_stream_content += chunk_content
-                    yield json.dumps(
-                        {
-                            "stream_type": "delegation",
-                            "chunk": {
-                                "type": "content",
-                                "content": chunk_content,
-                                "run_id": run_id,
-                                "origin_run_id": ephemeral_run.id,
-                            },
+                        yield json.dumps(payload)
+                        continue
+
+                    # ----------------------------------------
+                    # INTERCEPT: WebStatusEvent
+                    #
+                    # The delegated worker runs through its own
+                    # Project David SDK stream. Relay its web
+                    # lifecycle events back onto the parent run
+                    # so the caller's SDK can observe them.
+                    # ----------------------------------------
+                    if isinstance(event, WebStatusEvent):
+                        payload = {
+                            "type": "web_status",
+                            "run_id": run_id,
+                            "status": event.status,
                         }
+
+                        if event.message is not None:
+                            payload["message"] = event.message
+
+                        if event.tool is not None:
+                            payload["tool"] = event.tool
+
+                        # Preserve nested delegation provenance; older SDK events
+                        # fall back to the actual immediate child Run identity.
+                        payload["origin_run_id"] = (
+                            getattr(event, "origin_run_id", None) or ephemeral_run.id
+                        )
+                        for field in ("tool_call_id", "url", "favicon"):
+                            value = getattr(event, field, None)
+                            if value is not None:
+                                payload[field] = value
+
+                        yield json.dumps(payload)
+                        continue
+
+                    #  GUARD 1: Status Events
+                    guard1_triggered = (
+                        hasattr(event, "tool")
+                        or hasattr(event, "status")
+                        or getattr(event, "type", "") == "status"
                     )
+                    if guard1_triggered:
+                        # ---> CATCH INSTANT FAILURE AND READ DB ERROR <---
+                        if getattr(event, "status", None) == "failed":
+                            execution_had_error = True
+
+                            event_message = getattr(event, "message", None)
+                            if (
+                                event_message
+                                and str(event_message).strip().lower() != "none"
+                            ):
+                                worker_failure_reason = str(event_message)
+
+                            try:
+                                failed_run_obj = await self._native_exec.retrieve_run(
+                                    ephemeral_run.id
+                                )
+
+                                last_err = getattr(
+                                    failed_run_obj,
+                                    "last_error",
+                                    None,
+                                )
+
+                                if hasattr(last_err, "model_dump"):
+                                    last_err = last_err.model_dump()
+
+                                if last_err:
+                                    worker_failure_reason = str(last_err)
+
+                                LOG.critical(
+                                    "FATAL RUN ERROR: worker=%s reason=%s",
+                                    ephemeral_worker.id,
+                                    worker_failure_reason,
+                                )
+
+                            except Exception as lifecycle_exc:
+                                LOG.critical(
+                                    "Failed retrieving worker failure state: %s",
+                                    lifecycle_exc,
+                                )
+
+                            if not worker_failure_reason:
+                                worker_failure_reason = (
+                                    "Delegated worker inference stream failed."
+                                )
+                        continue
+                    passed_guard1 += 1
+
+                    #  GUARD 2: Tool Call Payload
+                    guard2_triggered = getattr(event, "tool_calls", None) or getattr(
+                        event, "function_call", None
+                    )
+                    if guard2_triggered:
+                        tool_calls = getattr(event, "tool_calls", [])
+                        tc_list = (
+                            tool_calls if isinstance(tool_calls, list) else [tool_calls]
+                        )
+                        for tc in tc_list:
+                            func = getattr(tc, "function", None)
+                            if func:
+                                name = getattr(func, "name", "unknown")
+                                args = getattr(func, "arguments", "")
+                                LOG.critical(
+                                    "[WORKER EXECUTES TOOL] Worker %s called: %s | Args: %s",
+                                    ephemeral_worker.id,
+                                    name,
+                                    args,
+                                )
+                        continue
+                    passed_guard2 += 1
+
+                    # Typed SDK events are the authority: ReasoningEvent also has
+                    # a content attribute and must never be relabelled as prose.
+                    if isinstance(event, ReasoningEvent):
+                        chunk_reasoning = (
+                            getattr(event, "reasoning", None) or event.content
+                        )
+                    else:
+                        chunk_reasoning = None
+
+                    if chunk_reasoning:
+                        yield json.dumps(
+                            {
+                                "stream_type": "delegation",
+                                "chunk": {
+                                    "type": "reasoning",
+                                    "content": chunk_reasoning,
+                                    "run_id": run_id,
+                                },
+                            }
+                        )
+
+                    if not isinstance(event, ContentEvent):
+                        continue
+                    chunk_content = event.content
+                    if chunk_content and isinstance(chunk_content, str):
+                        captured_stream_content += chunk_content
+                        yield json.dumps(
+                            {
+                                "stream_type": "delegation",
+                                "chunk": {
+                                    "type": "content",
+                                    "content": chunk_content,
+                                    "run_id": run_id,
+                                    "origin_run_id": ephemeral_run.id,
+                                },
+                            }
+                        )
 
             LOG.critical(
                 " [STREAM_SUMMARY] worker=%s | total_raw_events=%d | "
@@ -897,6 +930,16 @@ class DelegationMixin:
             )
 
             delegation_succeeded = not execution_had_error
+
+        except (asyncio.CancelledError, GeneratorExit):
+            # Cancellation/closure must reach the durable child even when its
+            # synchronous SDK iterator is blocked waiting for another frame.
+            if ephemeral_run is not None:
+                try:
+                    await self._native_exec.cancel_execution_tree(ephemeral_run.id)
+                except Exception:
+                    LOG.exception("[DELEGATE] Child cancellation persistence failed")
+            raise
 
         except Exception as exc:
             execution_had_error = True
