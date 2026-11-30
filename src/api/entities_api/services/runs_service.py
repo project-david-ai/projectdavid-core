@@ -468,6 +468,23 @@ class RunService:
                 if run.user_id != owner_id:
                     raise HTTPException(409, "Run ownership changed.")
 
+            else:
+                run = (
+                    db.query(Run)
+                    .filter(Run.id == run_id)
+                    .populate_existing()
+                    .with_for_update()
+                    .one()
+                )
+
+            # Cancellation is irreversible for this logical Run. A stale
+            # provider thread must not revive it or overwrite it with success.
+            if (
+                str(getattr(run.status, "value", run.status)) == "cancelled"
+                and status != StatusEnum.cancelled
+            ):
+                raise HTTPException(409, "Cancelled Run cannot transition")
+
             # Terminal reconciliation remains available during quarantine.
             self._apply_status_transition(run, status)
 

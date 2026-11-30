@@ -13,6 +13,11 @@ class TogetherGptOssWorker(GptOssBaseWorker):
     Uses standard sync execution.
     """
 
+    # Capture raw REST/SSE emissions before the generic text normalizer.
+    CAPTURE_RESEARCH_WIRE = True
+    EXPLICIT_HARMONY_STOP = True
+    RECOVER_TOGETHER_WIRE = True
+
     def _get_client_instance(self, api_key: str):
         """
         Returns an async-ready Hyperbolic client.

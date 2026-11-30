@@ -59,10 +59,10 @@ class WebSessionCache:
     def _cache_key(self, url: str) -> str:
         """
         We hash the URL to create a safe, consistent Redis key.
-        Prefix: 'web_session:'
+        Prefix: 'web_session:v2:' (excludes legacy unvalidated documents).
         """
         url_hash = hashlib.md5(url.encode("utf-8"), usedforsecurity=False).hexdigest()
-        return f"web_session:{url_hash}"
+        return f"web_session:v2:{url_hash}"
 
     def _favicon_key(self, url: str) -> str:
         # Exact page URL, not a shared origin: declared icons may differ by page.
@@ -137,11 +137,11 @@ class WebSessionCache:
         data = await self.get_session(url)
 
         if not data:
-            return "❌ Error: Cache miss. This URL has not been loaded yet. Please call `web_read` first."
+            return "❌ Error: Cache miss. This URL has not been loaded yet. Please call `read_web_page` first."
 
         total_pages = data["total_pages"]
 
-        if page_index >= total_pages:
+        if page_index < 0 or page_index >= total_pages:
             return f"❌ Error: Page {page_index} out of bounds. Total pages: {total_pages}. (Try page {total_pages - 1})"
 
         chunk_content = data["chunks"][page_index]
@@ -158,7 +158,7 @@ class WebSessionCache:
 
         if page_index < total_pages - 1:
             output.append(
-                f"👉 SYSTEM NOTICE: Content continues. To read the next part, call `web_scroll(url='{data['url']}', page={page_index + 1})`"
+                f"Content continues. If more context is needed, use `scroll_web_page(url='{data['url']}', page={page_index + 1})`"
             )
         else:
             output.append("✅ SYSTEM NOTICE: End of Document.")
@@ -174,7 +174,7 @@ class WebSessionCache:
         data = await self.get_session(url)
 
         if not data:
-            return "❌ Error: Cache miss. This URL has not been loaded yet. Please call `web_read` first."
+            return "❌ Error: Cache miss. This URL has not been loaded yet. Please call `read_web_page` first."
 
         chunks = data["chunks"]
         query_lower = query.lower()
@@ -209,7 +209,7 @@ class WebSessionCache:
 
         output.append("\n" + "=" * 30)
         output.append(
-            "👉 SYSTEM HINT: Use `web_scroll(url, page=X)` to read the full context of a specific page."
+            "If further context is needed, use `scroll_web_page(url, page=X)`."
         )
 
         return "\n".join(output)

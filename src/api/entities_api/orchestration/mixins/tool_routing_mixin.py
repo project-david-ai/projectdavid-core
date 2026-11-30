@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import aclosing
 from typing import AsyncGenerator, Dict, List, Optional, Union
 
 from src.api.entities_api.services.logging_service import LoggingUtility
@@ -337,6 +338,7 @@ class ToolRoutingMixin:
         )
 
         for fc in batch:
+            await self._native_exec.assert_execution_active(run_id)
             name = fc.get("name")
             args = fc.get("arguments")
             current_call_id = tool_call_id or fc.get("id")
@@ -389,6 +391,27 @@ class ToolRoutingMixin:
                 continue
 
             LOG.info("TOOL-ROUTER ▸ scratchpad thread id: %s", scratch_pad_thread)
+            if getattr(self, "_research_output_role", None):
+                admission = await self._native_exec.research_control(
+                    run_id,
+                    operation="tool",
+                    tool_name=name,
+                    arguments=args,
+                    call_id=current_call_id,
+                )
+                if getattr(self, "_research_finalizing", False) or not admission.get(
+                    "allowed"
+                ):
+                    self._research_force_synthesis = True
+                    await self._native_exec.submit_tool_output(
+                        thread_id=thread_id,
+                        assistant_id=assistant_id,
+                        tool_call_id=current_call_id,
+                        content="Research tool unavailable: "
+                        + str(admission.get("reason") or "synthesis"),
+                        is_error=True,
+                    )
+                    continue
             LOG.info("TOOL-ROUTER ▶ dispatching: %s (ID: %s)", name, current_call_id)
             self._tools_called.append(name)
 
@@ -475,18 +498,21 @@ class ToolRoutingMixin:
             # Delegation / deep research / memory tools
             # ----------------------------------------------------------
             elif name == "delegate_research_task":
-                async for chunk in self.handle_delegate_research_task(
-                    thread_id=thread_id,
-                    run_id=run_id,
-                    assistant_id=assistant_id,
-                    arguments_dict=args,
-                    tool_call_id=current_call_id,
-                    decision=decision,
-                    inference_api_key=None if provider_key_id else api_key,
-                    provider_key_id=provider_key_id,
-                    project_david_api_key=project_david_api_key,
-                ):
-                    yield chunk
+                async with aclosing(
+                    self.handle_delegate_research_task(
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        assistant_id=assistant_id,
+                        arguments_dict=args,
+                        tool_call_id=current_call_id,
+                        decision=decision,
+                        inference_api_key=None if provider_key_id else api_key,
+                        provider_key_id=provider_key_id,
+                        project_david_api_key=project_david_api_key,
+                    )
+                ) as delegation:
+                    async for chunk in delegation:
+                        yield chunk
 
             elif name == "delegate_engineer_task":
                 async for chunk in self.handle_delegate_engineer_task(

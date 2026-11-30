@@ -14,7 +14,6 @@ from typing import Any, AsyncGenerator, Dict, Generator, List, Optional, Union
 
 from dotenv import load_dotenv
 from entities_api.cache.assistant_cache import AssistantCache
-from entities_api.clients.delta_normalizer import DeltaNormalizer
 from entities_api.platform_tools.delegated_model_map.delegation_model_map import (
     get_delegated_model,
 )
@@ -61,6 +60,15 @@ class GptOssBaseWorker(
     # Override in subclasses for providers with per-request image caps.
     # None = unlimited.
     VISION_MAX_IMAGES: Optional[int] = None
+
+    # The recursive Core loop owns research answer persistence and completion.
+    _core_owns_research_output = True
+
+    # Match Qwen: providers without native tool support can retain text schemas.
+    USE_NATIVE_TOOLS: bool = True
+    CAPTURE_RESEARCH_WIRE: bool = False
+    EXPLICIT_HARMONY_STOP: bool = False
+    RECOVER_TOGETHER_WIRE: bool = False
 
     def __init__(
         self,
@@ -165,6 +173,7 @@ class GptOssBaseWorker(
         current_block: str | None = None
 
         pre_mapped_model = model
+        self._inference_model = pre_mapped_model
         try:
             if hasattr(self, "_get_model_map") and (
                 mapped := self._get_model_map(model)
@@ -214,6 +223,14 @@ class GptOssBaseWorker(
                 web_access_setting = False
                 research_worker_setting = False
                 junior_engineer_setting = False
+                if not kwargs.get("project_david_api_key"):
+                    raise RuntimeError(
+                        "Deep Research requires the caller Project David API key."
+                    )
+                if not api_key:
+                    raise RuntimeError(
+                        "Deep Research requires the caller provider API key."
+                    )
                 delegation_model = get_delegated_model(requested_model=pre_mapped_model)
                 await self._native_exec.update_run_fields(
                     run_id,
@@ -300,7 +317,8 @@ class GptOssBaseWorker(
                 assistant_id=self.assistant_id,
                 thread_id=thread_id,
                 trunk=True,
-                structured_tool_call=True,
+                structured_tool_call=self.USE_NATIVE_TOOLS,
+                native_research_tool_protocol=self.USE_NATIVE_TOOLS,
                 force_refresh=force_refresh,
                 agent_mode=agent_mode_setting,
                 decision_telemetry=decision_telemetry,
@@ -311,8 +329,19 @@ class GptOssBaseWorker(
                 junior_engineer=junior_engineer_setting,
             )
 
-            # GPT-OSS specific: extract tool definitions from system prompt
-            cleaned_ctx, extracted_tools = self.prepare_native_tool_context(raw_ctx)
+            # Extract only when native tool passing is enabled. Otherwise retain
+            # the text-embedded schemas for the legacy parser.
+            cleaned_ctx, extracted_tools = raw_ctx, None
+            if self.USE_NATIVE_TOOLS:
+                cleaned_ctx, extracted_tools = self.prepare_native_tool_context(raw_ctx)
+                if extracted_tools:
+                    LOG.info(
+                        "NATIVE TOOLS  Extracted %d tool(s) for native dispatch: %s",
+                        len(extracted_tools),
+                        [t.get("function", {}).get("name") for t in extracted_tools],
+                    )
+                else:
+                    LOG.warning("NATIVE TOOLS  No tools extracted from system message.")
 
             # ------------------------------------------------------------------
             # 7. MULTIMODAL NORMALISATION
@@ -333,8 +362,7 @@ class GptOssBaseWorker(
                 )
 
             if not api_key:
-                yield json.dumps({"type": "error", "content": "Missing API key."})
-                return
+                raise RuntimeError("Missing API key.")
 
             client = self._get_client_instance(api_key=api_key)
 
@@ -355,23 +383,54 @@ class GptOssBaseWorker(
                 _top_p,
             )
 
+            # Harmony action boundaries apply to research synthesis as well as
+            # tool-bearing turns. Enable explicit stops per provider.
+            harmony_stop = bool(
+                self.EXPLICIT_HARMONY_STOP
+                and (self.is_deep_research or research_worker_setting)
+            )
+            stop_kwargs = {"stop": ["<|call|>", "<|return|>"]} if harmony_stop else {}
+            if harmony_stop:
+                LOG.info("OSS_HARMONY_STOP_REQUEST run=%s model=%s", run_id, model)
+
             raw_stream = client.stream_chat_completion(
                 messages=cleaned_ctx,
                 model=model,
+                **stop_kwargs,
+                **({"tools": extracted_tools} if extracted_tools else {}),
                 **({"max_tokens": _max_tokens} if _max_tokens is not None else {}),
                 **({"top_p": _top_p} if _top_p is not None else {}),
                 temperature=_temperature,
                 stream=True,
             )
 
+            wire_capture = None
+            if self.CAPTURE_RESEARCH_WIRE and (
+                self.is_deep_research or research_worker_setting
+            ):
+                from entities_api.clients.gpt_oss_wire import GptOssWireCapture
+
+                wire_capture = GptOssWireCapture(
+                    run_id,
+                    extracted_tools,
+                    allow_provider_recovery=self.RECOVER_TOGETHER_WIRE,
+                )
+                raw_stream = wire_capture.frames(raw_stream)
+
             yield json.dumps({"type": "status", "status": "started", "run_id": run_id})
 
             # ------------------------------------------------------------------
             # 8. STREAM LOOP
             # ------------------------------------------------------------------
-            async for chunk in DeltaNormalizer.async_iter_deltas(raw_stream, run_id):
+            structured_tool_calls: List[Dict[str, Any]] = []
+            async for chunk in self._provider_deltas(raw_stream, run_id):
                 if stop_event.is_set():
-                    break
+                    raise asyncio.CancelledError()
+
+                if chunk.get("type") == "tool_call":
+                    structured_call = chunk.get("content")
+                    if isinstance(structured_call, dict):
+                        structured_tool_calls.append(structured_call)
 
                 (
                     current_block,
@@ -406,44 +465,116 @@ class GptOssBaseWorker(
                 {"type": "status", "status": "processing", "run_id": run_id}
             )
 
-            # GPT-OSS specific: sanitize malformed <fc> tags
-            if "<fc>" in accumulated:
-                try:
-                    fc_pattern = r"<fc>(.*?)</fc>"
-                    matches = re.findall(fc_pattern, accumulated, re.DOTALL)
-                    for original_content in matches:
-                        try:
-                            json.loads(original_content)
-                            continue
-                        except json.JSONDecodeError:
-                            pass
+            tool_calls_batch = []
+            recovered_wire = wire_capture is not None and wire_capture.recovered
+            if recovered_wire:
+                # Never merge speculative legacy text from the failed provider turn.
+                tool_calls_batch = self.normalize_structured_function_calls(
+                    wire_capture.calls
+                )
+                if len(tool_calls_batch) != 1:
+                    raise ValueError("Recovered GPT-OSS call did not normalize")
+                self.set_function_call_state(tool_calls_batch)
+                self.set_tool_response_state(True)
+                for call in tool_calls_batch:
+                    yield json.dumps(
+                        {
+                            "type": "tool_call",
+                            "run_id": run_id,
+                            "content": {
+                                **call,
+                                "arguments": json.dumps(call["arguments"]),
+                            },
+                        }
+                    )
+            elif structured_tool_calls and wire_capture is None:
+                tool_calls_batch = self.set_structured_function_calls(
+                    structured_tool_calls
+                )
 
-                        fix_match = re.match(
-                            r"^\s*([a-zA-Z0-9_]+)\s*(\{.*)", original_content, re.DOTALL
-                        )
-                        if fix_match:
-                            func_name, func_args = fix_match.group(1), fix_match.group(
-                                2
-                            )
+            if not recovered_wire and (
+                not tool_calls_batch or wire_capture is not None
+            ):
+                # GPT-OSS specific: sanitize malformed <fc> tags
+                if "<fc>" in accumulated:
+                    try:
+                        fc_pattern = r"<fc>(.*?)</fc>"
+                        matches = re.findall(fc_pattern, accumulated, re.DOTALL)
+                        for original_content in matches:
                             try:
-                                parsed_args, _ = json.JSONDecoder().raw_decode(
-                                    func_args
-                                )
-                                valid_payload = json.dumps(
-                                    {"name": func_name, "arguments": parsed_args}
-                                )
-                                accumulated = accumulated.replace(
-                                    f"<fc>{original_content}</fc>",
-                                    f"<fc>{valid_payload}</fc>",
-                                )
-                            except Exception:
+                                json.loads(original_content)
+                                continue
+                            except json.JSONDecodeError:
                                 pass
-                except Exception as e:
-                    LOG.error(f"Error during tool call sanitization: {e}")
 
-            tool_calls_batch = self.parse_and_set_function_calls(
-                accumulated, assistant_reply
-            )
+                            fix_match = re.match(
+                                r"^\s*([a-zA-Z0-9_]+)\s*(\{.*)",
+                                original_content,
+                                re.DOTALL,
+                            )
+                            if fix_match:
+                                func_name, func_args = fix_match.group(
+                                    1
+                                ), fix_match.group(2)
+                                try:
+                                    parsed_args, _ = json.JSONDecoder().raw_decode(
+                                        func_args
+                                    )
+                                    valid_payload = json.dumps(
+                                        {"name": func_name, "arguments": parsed_args}
+                                    )
+                                    accumulated = accumulated.replace(
+                                        f"<fc>{original_content}</fc>",
+                                        f"<fc>{valid_payload}</fc>",
+                                    )
+                                except Exception:
+                                    pass
+                    except Exception as e:
+                        LOG.error(f"Error during tool call sanitization: {e}")
+
+                legacy_calls = self.parse_and_set_function_calls(
+                    accumulated, assistant_reply
+                )
+                if wire_capture is None:
+                    tool_calls_batch = legacy_calls
+                else:
+                    from entities_api.clients.gpt_oss_wire import merge_mirrored_calls
+
+                    wire_calls = self.normalize_structured_function_calls(
+                        wire_capture.calls
+                    )
+                    normalized_calls = self.normalize_structured_function_calls(
+                        structured_tool_calls
+                    )
+                    tool_calls_batch = merge_mirrored_calls(
+                        merge_mirrored_calls(wire_calls, normalized_calls), legacy_calls
+                    )
+                    self.set_function_call_state(tool_calls_batch)
+                    self.set_tool_response_state(bool(tool_calls_batch))
+                    LOG.info(
+                        "OSS_RESEARCH_PARSE run=%s wire=%d normalized=%d legacy=%d dispatched=%d",
+                        run_id,
+                        len(wire_calls),
+                        len(normalized_calls),
+                        len(legacy_calls),
+                        len(tool_calls_batch),
+                    )
+                    # Existing normalized events were already streamed. Publish
+                    # only newly recovered calls, retaining provider call IDs.
+                    recovered = merge_mirrored_calls(normalized_calls, wire_calls)[
+                        len(normalized_calls) :
+                    ]
+                    for call in recovered:
+                        yield json.dumps(
+                            {
+                                "type": "tool_call",
+                                "run_id": run_id,
+                                "content": {
+                                    **call,
+                                    "arguments": json.dumps(call["arguments"]),
+                                },
+                            }
+                        )
             message_to_save = assistant_reply
             final_status = StatusEnum.completed.value
 
@@ -479,23 +610,26 @@ class GptOssBaseWorker(
                         f"   ▸ Tool: {item['function']['name']} | ID: {item['id']}"
                     )
 
-            if message_to_save:
+            defer_research_final = bool(
+                getattr(self, "_research_output_role", None) and not tool_calls_batch
+            )
+            if message_to_save and not defer_research_final:
                 await self.finalize_conversation(
                     message_to_save, thread_id, self.assistant_id, run_id
                 )
 
-            await self._native_exec.update_run_status(run_id, final_status)
+            if not defer_research_final:
+                await self._native_exec.update_run_status(run_id, final_status)
 
-            if not tool_calls_batch:
+            if not tool_calls_batch and not defer_research_final:
                 yield json.dumps(
                     {"type": "status", "status": "complete", "run_id": run_id}
                 )
 
         except Exception as exc:
             LOG.error(f"DEBUG: Stream Exception: {exc}")
-            yield json.dumps(
-                {"type": "error", "content": f"Stream error: {exc}", "run_id": run_id}
-            )
+            # OrchestratorCore owns run failure lifecycle.
+            raise
 
         finally:
             stop_event.set()

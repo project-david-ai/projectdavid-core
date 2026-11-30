@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from contextlib import aclosing
 from threading import Event
 from typing import Any, Callable, Generator, Optional
 
@@ -115,6 +117,39 @@ class StreamingMixin:
 
     def check_cancellation_flag(self) -> bool:
         return self._cancelled
+
+    async def _provider_deltas(self, raw_stream, run_id):
+        """Close the active HTTP iterator on cancellation, truncation or deadline."""
+        from entities_api.clients.delta_normalizer import DeltaNormalizer
+
+        await self._native_exec.assert_execution_active(run_id)
+        budget = getattr(self, "_research_budget", None)
+        deadline = None
+        if budget:
+            deadline = (
+                budget["hard_deadline"]
+                if self._research_finalizing
+                else budget["deadline"]
+            )
+            if self._research_finalizing:
+                deadline = min(deadline, time.time() + 120)
+        self._provider_finish_reason = None
+        async with aclosing(raw_stream):
+            async with asyncio.timeout(
+                max(0, deadline - time.time()) if deadline else None
+            ):
+                async with aclosing(
+                    DeltaNormalizer.async_iter_deltas(raw_stream, run_id)
+                ) as normalized:
+                    async for chunk in normalized:
+                        if chunk.get("type") == "provider_finish":
+                            self._provider_finish_reason = chunk.get("reason")
+                            continue
+                        yield chunk
+        if getattr(
+            self, "_research_output_role", None
+        ) and self._provider_finish_reason not in {"stop", "tool_calls"}:
+            raise RuntimeError("Research provider response interrupted or truncated")
 
     async def _shunt_to_redis_stream(
         self, redis, stream_key, chunk_dict, *, maxlen=1000, ttl_seconds=3600

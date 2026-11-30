@@ -18,6 +18,9 @@ from src.api.entities_api.services.logging_service import LoggingUtility
 
 LOG = LoggingUtility()
 
+# Generation allowance for ephemeral research actors, not ordinary chat.
+RESEARCH_MAX_TOKENS = 8192
+
 
 class AssistantManager:
     """
@@ -73,6 +76,7 @@ class AssistantManager:
         """Temporary research supervisor — owned by the run's user."""
         return await self._native_exec.create_assistant(
             user_id=user_id,
+            max_tokens=RESEARCH_MAX_TOKENS,
             name=f"worker_{uuid.uuid4().hex[:8]}",
             description="Temp research supervisor",
             tools=[{"type": "scratchpad"}, delegate_research_task],
@@ -98,6 +102,7 @@ class AssistantManager:
         """
         return await self._native_exec.create_assistant(
             user_id=user_id,
+            max_tokens=RESEARCH_MAX_TOKENS,
             name=f"worker_{uuid.uuid4().hex[:8]}",
             description="Ephemeral research worker",
             tools=[
