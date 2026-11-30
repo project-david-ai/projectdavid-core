@@ -1,3 +1,12 @@
+## [1.66.1](https://github.com/project-david-ai/projectdavid-core/compare/v1.66.0...v1.66.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **core:** resolve PR lint while preserving dynamic test dependencies ([75dc3db](https://github.com/project-david-ai/projectdavid-core/commit/75dc3db86b71e7cede1c1c56bbd801eb28322c28))
+* **gpt-oss:** resolve E721 while preserving index validation ([e160c89](https://github.com/project-david-ai/projectdavid-core/commit/e160c896f1497639cfdd4ac881aec638a95daea9))
+* **research:** harden agent lifecycle and GPT-OSS Harmony protocol ([62ba0a1](https://github.com/project-david-ai/projectdavid-core/commit/62ba0a138481466dc61f96cd1971b6618a471c31))
+
 # [1.66.0](https://github.com/project-david-ai/projectdavid-core/compare/v1.65.0...v1.66.0) (2026-11-27)
 
 
