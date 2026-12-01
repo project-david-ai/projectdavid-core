@@ -5,7 +5,7 @@ from entities_api.platform_tools.definitions.scratch_pad.read_scratchpad import 
     read_scratchpad,
 )
 from entities_api.platform_tools.definitions.web_search.perform_web_search import (
-    perform_web_search,
+    perform_web_search_text as perform_web_search,
 )
 from entities_api.platform_tools.definitions.web_search.read_web_page import (
     read_web_page,

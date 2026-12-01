@@ -183,6 +183,7 @@ class ContextMixin:
         tools: Optional[List[Dict[str, Any]]],
         *,
         decision_telemetry: bool = False,
+        text_only_web_search: bool = False,
     ) -> List[Dict[str, Any]]:
 
         mandatory_platform_tools = []
@@ -230,6 +231,19 @@ class ContextMixin:
                 seen_names.add(name)
                 deduped_platform_tools.append(tool)
 
+        if text_only_web_search:
+            from entities_api.platform_tools.definitions.web_search.perform_web_search import (
+                perform_web_search_text,
+            )
+
+            deduped_platform_tools = [
+                (
+                    perform_web_search_text
+                    if tool["function"]["name"] == "perform_web_search"
+                    else tool
+                )
+                for tool in deduped_platform_tools
+            ]
         return deduped_platform_tools + resolved_user_tools
 
     @staticmethod
@@ -380,6 +394,7 @@ class ContextMixin:
         final_tools = self._resolve_and_prioritize_platform_tools(
             tools=raw_tools_list,
             decision_telemetry=decision_telemetry,
+            text_only_web_search=True,
         )
 
         content_blocks = [
@@ -460,6 +475,7 @@ class ContextMixin:
         final_tools = self._resolve_and_prioritize_platform_tools(
             tools=raw_tools_list,
             decision_telemetry=decision_telemetry,
+            text_only_web_search=True,
         )
 
         content_blocks = [

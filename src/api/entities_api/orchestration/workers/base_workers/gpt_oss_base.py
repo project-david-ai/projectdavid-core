@@ -383,12 +383,36 @@ class GptOssBaseWorker(
                 _top_p,
             )
 
+            # A provider may emit final-channel prose before a later tool call.
+            # For ordinary web-enabled turns, hold only answer content until
+            # routing is resolved. Research and non-web streams keep their
+            # existing lifecycle and token delivery.
+            # Native web_search registration does not set the legacy
+            # web_access flag. Use the actual functions exposed to the provider.
+            native_web_search = any(
+                tool.get("function", {}).get("name") == "perform_web_search"
+                for tool in (extracted_tools or [])
+            )
+            defer_web_content = bool(
+                (web_access_setting or native_web_search)
+                and not self.is_engineer
+                and not junior_engineer_setting
+                and not self.is_deep_research
+                and not research_worker_setting
+                and not getattr(self, "_research_output_role", None)
+            )
+            # Together's existing Harmony policy also applies to ordinary native
+            # web turns. Keep other providers and non-web roles unchanged.
+            ordinary_web_wire = bool(
+                defer_web_content and native_web_search and self.RECOVER_TOGETHER_WIRE
+            )
+            harmony_turn = bool(
+                self.is_deep_research or research_worker_setting or ordinary_web_wire
+            )
+
             # Harmony action boundaries apply to research synthesis as well as
             # tool-bearing turns. Enable explicit stops per provider.
-            harmony_stop = bool(
-                self.EXPLICIT_HARMONY_STOP
-                and (self.is_deep_research or research_worker_setting)
-            )
+            harmony_stop = bool(self.EXPLICIT_HARMONY_STOP and harmony_turn)
             stop_kwargs = {"stop": ["<|call|>", "<|return|>"]} if harmony_stop else {}
             if harmony_stop:
                 LOG.info("OSS_HARMONY_STOP_REQUEST run=%s model=%s", run_id, model)
@@ -405,9 +429,7 @@ class GptOssBaseWorker(
             )
 
             wire_capture = None
-            if self.CAPTURE_RESEARCH_WIRE and (
-                self.is_deep_research or research_worker_setting
-            ):
+            if self.CAPTURE_RESEARCH_WIRE and harmony_turn:
                 from entities_api.clients.gpt_oss_wire import GptOssWireCapture
 
                 wire_capture = GptOssWireCapture(
@@ -442,7 +464,9 @@ class GptOssBaseWorker(
                     chunk, current_block, accumulated, assistant_reply, decision_buffer
                 )
 
-                if should_skip:
+                if should_skip or (
+                    defer_web_content and chunk.get("type") == "content"
+                ):
                     continue
 
                 yield json.dumps(chunk)
@@ -613,6 +637,9 @@ class GptOssBaseWorker(
             defer_research_final = bool(
                 getattr(self, "_research_output_role", None) and not tool_calls_batch
             )
+            if defer_web_content and stop_event.is_set():
+                raise asyncio.CancelledError()
+
             if message_to_save and not defer_research_final:
                 await self.finalize_conversation(
                     message_to_save, thread_id, self.assistant_id, run_id
@@ -622,6 +649,17 @@ class GptOssBaseWorker(
                 await self._native_exec.update_run_status(run_id, final_status)
 
             if not tool_calls_batch and not defer_research_final:
+                # Emit the same answer that was persisted, once. Tool-bearing
+                # turns persist only their manifest and never publish their
+                # speculative prose. A failed save must not release content.
+                if defer_web_content and assistant_reply:
+                    yield json.dumps(
+                        {
+                            "type": "content",
+                            "content": assistant_reply,
+                            "run_id": run_id,
+                        }
+                    )
                 yield json.dumps(
                     {"type": "status", "status": "complete", "run_id": run_id}
                 )

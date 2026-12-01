@@ -8,8 +8,12 @@ from projectdavid_common import UtilsInterface, ValidationInterface
 from projectdavid_orm import File
 
 from src.api.entities_api.db.database import SessionLocal
-from src.api.entities_api.models.models import Message, Thread
+from src.api.entities_api.models.models import Message, Run, Thread
 from src.api.entities_api.services.logging_service import LoggingUtility
+from src.api.entities_api.services.web_media_selection import (
+    resolve_media_records,
+    selected_media_ids,
+)
 
 validator = ValidationInterface()
 logging_utility = LoggingUtility()
@@ -414,6 +418,11 @@ class MessageService:
     #  Public API  (ownership enforced)
     # ──────────────────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _reject_reserved_metadata(message: validator.MessageCreate) -> None:
+        if "web_media" in (message.meta_data or {}):
+            raise HTTPException(status_code=422, detail="Reserved web_media metadata")
+
     def create_message(
         self,
         message: validator.MessageCreate,
@@ -424,6 +433,7 @@ class MessageService:
         )
         with SessionLocal() as db:
             self._assert_thread_owner(db, message.thread_id, user_id)
+            self._reject_reserved_metadata(message)
             self._assert_attachment_owners(
                 db,
                 message.attachments or [],
@@ -496,6 +506,55 @@ class MessageService:
                 has_more=len(db_messages) >= limit,
             )
 
+    def _resolve_reply_media(
+        self, db: Any, thread_id: str, assistant_id: str, run_id: str, content: str
+    ) -> Dict[str, Any]:
+        ids = selected_media_ids(content)
+        if not ids:
+            return {}
+        run = db.get(Run, run_id)
+        thread = db.get(Thread, thread_id)
+        if (
+            run is None
+            or thread is None
+            or run.thread_id != thread_id
+            or run.assistant_id != assistant_id
+            or run.user_id != thread.owner_id
+            or str(getattr(run.status, "value", run.status)) != "in_progress"
+        ):
+            return {}
+        messages = (
+            db.query(Message)
+            .filter(
+                Message.thread_id == thread_id,
+                Message.assistant_id == assistant_id,
+                Message.role == "tool",
+            )
+            .order_by(Message.sequence_no.desc())
+            .yield_per(100)
+        )
+        from src.api.entities_api.services.actions_service import ActionService
+
+        actions = ActionService()
+
+        def lookup_action(action_id):
+            try:
+                return actions.get_action(action_id)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+                return None
+
+        results = resolve_media_records(
+            ids,
+            messages,
+            run_id=run_id,
+            thread_id=thread_id,
+            assistant_id=assistant_id,
+            lookup_action=lookup_action,
+        )
+        return {"web_media": {"run_id": run_id, "results": results}} if results else {}
+
     def save_assistant_message_chunk(
         self,
         thread_id: str,
@@ -506,6 +565,7 @@ class MessageService:
         is_last_chunk: bool = False,
         *,
         user_id: Optional[str] = None,
+        web_media_run_id: Optional[str] = None,
     ) -> Optional[validator.MessageRead]:
         with SessionLocal() as db:
             if user_id is not None:
@@ -519,6 +579,15 @@ class MessageService:
                 return None
 
             complete_message = "".join(self.message_chunks.pop(thread_id, []))
+            metadata = {}
+            if web_media_run_id is not None:
+                if user_id is not None or role != "assistant":
+                    raise ValueError(
+                        "Web media selection is internal assistant output only"
+                    )
+                metadata = self._resolve_reply_media(
+                    db, thread_id, assistant_id, web_media_run_id, complete_message
+                )
             db_message = Message(
                 id=UtilsInterface.IdentifierService.generate_message_id(),
                 assistant_id=assistant_id,
@@ -526,7 +595,7 @@ class MessageService:
                 completed_at=int(time.time()),
                 content=complete_message,
                 created_at=int(time.time()),
-                meta_data={},
+                meta_data=metadata,
                 object="message",
                 role=role,
                 thread_id=thread_id,
@@ -573,6 +642,7 @@ class MessageService:
     ) -> validator.MessageRead:
         with SessionLocal() as db:
             self._assert_thread_owner(db, message.thread_id, user_id)
+            self._reject_reserved_metadata(message)
             db_message = Message(
                 id=UtilsInterface.IdentifierService.generate_message_id(),
                 assistant_id=message.assistant_id,
