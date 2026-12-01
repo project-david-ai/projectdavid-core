@@ -13,7 +13,7 @@ from projectdavid import Entity
 from projectdavid_common import UtilsInterface, ValidationInterface
 from projectdavid_orm.projectdavid_orm.models import AssistantMcpTool
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, not_, or_, select, union_all
+from sqlalchemy import and_, func, not_, null, or_, select, union_all
 from sqlalchemy.exc import IntegrityError
 
 from src.api.entities_api.db.database import SessionLocal
@@ -389,7 +389,15 @@ class AssistantService:
                 top_p=assistant.top_p,
                 temperature=assistant.temperature,
                 response_format=assistant.response_format,
-                max_tokens=assistant.max_tokens,
+                # SQLAlchemy normally substitutes the column default for None
+                # on INSERT. Explicit Auto must persist SQL NULL; omission
+                # retains the existing storage default.
+                max_tokens=(
+                    null()
+                    if assistant.max_tokens is None
+                    and "max_tokens" in assistant.model_fields_set
+                    else assistant.max_tokens
+                ),
                 max_turns=assistant.max_turns,
                 agent_mode=assistant.agent_mode,
                 web_access=assistant.web_access,
@@ -605,13 +613,6 @@ class AssistantService:
             else:
                 self._assert_owner(db_asst, user_id)
 
-            try:
-                cache = get_sync_invalidator()
-                cache.invalidate_sync(assistant_id)
-                logging_utility.info(f"Invalidated cache for assistant {assistant_id}")
-            except Exception as e:
-                logging_utility.error(f"Failed to invalidate cache: {e}")
-
             data = assistant_update.model_dump(exclude_unset=True)
 
             for key, val in data.items():
@@ -660,6 +661,15 @@ class AssistantService:
                 )
 
             db.commit()
+
+            # Invalidate only after the new configuration is committed.
+            try:
+                cache = get_sync_invalidator()
+                cache.invalidate_sync(assistant_id)
+                logging_utility.info(f"Invalidated cache for assistant {assistant_id}")
+            except Exception as e:
+                logging_utility.error(f"Failed to invalidate cache: {e}")
+
             db.refresh(db_asst)
             return self.map_to_read_model(db_asst)
 
