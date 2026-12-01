@@ -1,3 +1,15 @@
+# [1.67.0](https://github.com/project-david-ai/projectdavid-core/compare/v1.66.1...v1.67.0) (2026-12-01)
+
+
+### Bug Fixes
+
+* **gpt-oss:** harden native web tool execution and final answer publication ([81808a9](https://github.com/project-david-ai/projectdavid-core/commit/81808a9f6d385676fa4863c145b20a56ffc38288))
+
+
+### Features
+
+* **web:** add structured image and video discovery, streaming and persistence ([b96315c](https://github.com/project-david-ai/projectdavid-core/commit/b96315c2dd2c4685501ccfd7ab8bdb444ac5719b))
+
 ## [1.66.1](https://github.com/project-david-ai/projectdavid-core/compare/v1.66.0...v1.66.1) (2026-11-30)
 
 
