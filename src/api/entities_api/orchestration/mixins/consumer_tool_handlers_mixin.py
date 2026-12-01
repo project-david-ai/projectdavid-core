@@ -24,6 +24,10 @@ from src.api.entities_api.services.mcp_registration_service import (
     McpRegistrationService,
 )
 from src.api.entities_api.services.request_activity import run_tracked_sync
+from src.api.entities_api.services.web_media_selection import (
+    media_events,
+    selected_media_ids,
+)
 
 load_dotenv()
 LOG = LoggingUtility()
@@ -668,14 +672,25 @@ class ConsumerToolHandlersMixin:
 
         LOG.info("TOOL-ROUTER Persisting assistant output for run %s", run_id)
 
-        await run_tracked_sync(
+        select_media = bool(
+            getattr(self, "_active_run_id", None) == run_id
+            and not getattr(self, "_research_output_role", None)
+            and not getattr(self, "is_deep_research", False)
+            and selected_media_ids(assistant_reply)
+            and not self.get_function_call_state()
+        )
+        message = await run_tracked_sync(
             self._save_assistant_message,
             thread_id,
             assistant_id,
             run_id,
             assistant_reply,
             is_error=False,
+            **({"web_media_run_id": run_id} if select_media else {}),
         )
+        if select_media and message is not None:
+            # Queue only data returned by durable assistant-message persistence.
+            self._pending_web_media_events = media_events(run_id, message.meta_data)
 
         if final_status is not None:
             await self._native_exec.update_run_status(
@@ -721,14 +736,16 @@ class ConsumerToolHandlersMixin:
         *,
         is_error: bool,
         forced_status: Optional[str] = None,
-    ) -> None:
-        self._native_exec.message_svc.save_assistant_message_chunk(
+        web_media_run_id: Optional[str] = None,
+    ) -> Any:
+        message = self._native_exec.message_svc.save_assistant_message_chunk(
             thread_id=thread_id,
             content=content,
             role="assistant",
             assistant_id=assistant_id,
             sender_id=assistant_id,
             is_last_chunk=True,
+            **({"web_media_run_id": web_media_run_id} if web_media_run_id else {}),
         )
 
         # Push to Redis cache so the next turn's context build sees this message.
@@ -750,3 +767,4 @@ class ConsumerToolHandlersMixin:
         # This method also persists assistant tool-call envelopes. Saving
         # one of those rows must never imply that the logical Run has
         # reached a terminal state.
+        return message

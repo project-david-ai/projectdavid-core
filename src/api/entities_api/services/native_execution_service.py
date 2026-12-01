@@ -912,14 +912,21 @@ class NativeExecutionService:
         content: str,
         action_id: Optional[str] = None,
         is_error: bool = False,
+        *,
+        web_media: Optional[Dict[str, Any]] = None,
     ) -> Any:
+        metadata = {"action_id": action_id, "is_error": is_error}
+        if web_media is not None:
+            if is_error or not action_id or not tool_call_id:
+                raise ValueError("Media requires a successful correlated tool action")
+            metadata["web_media"] = web_media
         msg_req = self.val_interface.MessageCreate(
             thread_id=thread_id,
             assistant_id=assistant_id,
             role="tool",
             content=content,
             tool_call_id=tool_call_id,
-            meta_data={"action_id": action_id, "is_error": is_error},
+            meta_data=metadata,
         )
         result = await run_tracked_sync(
             self.message_svc.submit_tool_output_internal, msg_req

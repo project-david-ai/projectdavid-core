@@ -32,6 +32,10 @@ from src.api.entities_api.services.provider_key_service import (
 from src.api.entities_api.services.stateless_inference_service import (
     StatelessInferenceService,
 )
+from src.api.entities_api.services.web_media_selection import (
+    WebMediaFrame,
+    is_untrusted_media_frame,
+)
 
 router = APIRouter()
 logging_utility = LoggingUtility()
@@ -460,6 +464,9 @@ async def completions(
         )
         async with _closing_execution(execution):
             async for chunk in execution:
+                if is_untrusted_media_frame(chunk):
+                    logging_utility.warning("Discarding untrusted web_media frame")
+                    continue
                 yield chunk
 
     # ------------------------------------------------------------------
@@ -481,7 +488,10 @@ async def completions(
                 async with _closing_execution(event_generator()) as execution:
                     async for chunk in execution:
                         chunk_count += 1
-                        yield _frame_chunk(chunk, run_id)
+                        if isinstance(chunk, WebMediaFrame):
+                            yield f"data: {json.dumps(chunk)}\n\n"
+                        else:
+                            yield _frame_chunk(chunk, run_id)
 
                 if not error_occurred:
                     yield "data: [DONE]\n\n"
@@ -530,6 +540,7 @@ async def completions(
     start_time = time.time()
     run_id = stream_request.run_id
     content_parts = []
+    web_media = []
     error_message = None
 
     try:
@@ -549,6 +560,9 @@ async def completions(
 
                 if chunk_type == "content":
                     content_parts.append(parsed.get("content", ""))
+
+                elif isinstance(chunk, WebMediaFrame):
+                    web_media.extend(chunk["results"])
 
                 elif chunk_type == "error":
                     error_message = parsed.get("message") or parsed.get(
@@ -586,5 +600,6 @@ async def completions(
             "type": "content",
             "model": effective_model,
             "elapsed_s": round(elapsed, 3),
+            **({"web_media": web_media} if web_media else {}),
         }
     )

@@ -644,7 +644,7 @@ class OrchestratorCore(
         api_key: Optional[str] = None,
         max_turns: int = 200,
         **kwargs,
-    ) -> AsyncGenerator[Union[str, StreamEvent], None]:
+    ) -> AsyncGenerator[Union[str, StreamEvent, Dict[str, Any]], None]:
         """
         Level 3 Recursive Orchestrator (Batch-Aware).
 
@@ -774,6 +774,7 @@ class OrchestratorCore(
                 self.set_tool_response_state(False)
                 self.set_function_call_state(None)
                 self._current_tool_call_id = None
+                self._pending_web_media_events = []
 
                 # ------------------------------------------------------
                 # Inference turn
@@ -831,6 +832,9 @@ class OrchestratorCore(
                                         "completed",
                                     ):
                                         continue
+                            if self._pending_web_media_events:
+                                for event in self._web_media_before_completion(chunk):
+                                    yield event
                             yield chunk
 
                 except TimeoutError:
@@ -1052,6 +1056,11 @@ class OrchestratorCore(
                             lifecycle_exc,
                         )
 
+                    else:
+                        # Providers without a terminal status frame still deliver
+                        # persisted media before the HTTP stream's [DONE] sentinel.
+                        for event in self._take_web_media_events():
+                            yield event
                     clean_exit = True
                     break
 
@@ -1327,6 +1336,34 @@ class OrchestratorCore(
             self._research_synthesis_retry_pending = False
             self._research_synthesis_retry_reason = ""
             self._research_synthesis_retries = 0
+
+    def _web_media_before_completion(self, chunk: Any) -> List[Dict[str, Any]]:
+        """Drain persisted selections once, ahead of a provider completion frame."""
+        if isinstance(chunk, str):
+            try:
+                chunk = json.loads(chunk)
+            except ValueError:
+                return []
+        if (
+            isinstance(chunk, dict)
+            and chunk.get("type") == "status"
+            and chunk.get("status") in ("complete", "completed")
+        ):
+            return self._take_web_media_events()
+        if isinstance(chunk, dict) and (
+            chunk.get("type") in ("error", "failed")
+            or (
+                chunk.get("type") == "status"
+                and chunk.get("status") in ("failed", "error")
+            )
+        ):
+            self._take_web_media_events()
+        return []
+
+    def _take_web_media_events(self) -> List[Dict[str, Any]]:
+        events = getattr(self, "_pending_web_media_events", [])
+        self._pending_web_media_events = []
+        return events
 
     def _schedule_research_synthesis_retry(self, run_id, code, instruction):
         """One correction-only inference, never another tool or a deadline extension."""

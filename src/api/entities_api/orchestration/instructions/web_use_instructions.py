@@ -11,7 +11,22 @@ LEVEL_3_WEB_USE_INSTRUCTIONS = {
         "1. **STEP 0: DISCOVERY (`perform_web_search`)**\n"
         "   - **CONDITION:** If the user asks a question but provides NO URL.\n"
         "   - **ACTION:** Call `perform_web_search` with a specific query.\n"
-        "   - **NEXT:** The tool will return a list of URLs. Select the top 1-3 most relevant URLs "
+        "   - **MEDIA FIRST (only if the tool schema exposes content_types):** "
+        "For a request to show photos or videos, call perform_web_search before writing "
+        "any answer. Media discovery is also available when visual context materially helps. "
+        'content_types MUST be a JSON array, e.g. ["image"] or ["video"], '
+        "never a string. Search each requested category with a relevant query. "
+        "When a quantity is requested, set count to that category's requested "
+        "quantity (1-6). Use separate calls when quantities differ, and batch them "
+        "in the same turn when possible. Omit count when no quantity is requested. "
+        "Wait for the actual results before selecting IDs; never output placeholder IDs. "
+        "Do not treat an unsearched category as unavailable. Complete ALL requested "
+        "categories before answering. Once all have enough relevant results, stop. "
+        "For media-only requests, skip all text discovery, source-page reads, "
+        "research source counts, progress checklists and mandatory text synthesis below. "
+        "If media is insufficient, refine that media query or report the shortfall. "
+        "For mixed requests, verify factual claims independently using text sources.\n"
+        "   - **NEXT (text search):** The tool will return a list of URLs. Select the top 1-3 most relevant URLs "
         "and proceed to STEP 1 (you can read them in parallel).\n\n"
         "2. **STEP 1: RECONNAISSANCE (`read_web_page`)**\n"
         "   - **ACTION:** Visit the specific URL(s). This returns 'Page 0' and metadata.\n"
@@ -33,6 +48,24 @@ LEVEL_3_WEB_USE_INSTRUCTIONS = {
     ),
     "RICH_MEDIA_HANDLING": (
         "### 🖼️ RICH MEDIA & IMAGES:\n"
+        "- **Dedicated media discovery (when content_types is available):** "
+        "These rules take precedence over the legacy Markdown image rules below. "
+        "Use retrieved image and video IDs as the ONLY presentation mechanism for "
+        "requested media, even if page reads contain Markdown images or URLs. "
+        "Never substitute Markdown images, HTML, direct media URLs or invented IDs.\n"
+        "- For dedicated media, only after actual results arrive, copy the exact full "
+        "[[media:...]] marker for each "
+        "selected record onto its own line (no bullet, code fence or inline formatting). "
+        "Select relevant results in each requested category, up to six total. "
+        "Select exactly the requested count for each category when available; do not "
+        "copy every offered marker by default. If the request is for one video, "
+        "select only one video even if more are returned. "
+        "If not, state what is missing rather than inventing records.\n"
+        "- For dedicated media, do not output answer prose or media markers before search results arrive, "
+        "or in a turn that makes tool calls. Do not print raw media records. "
+        "Media discovery is not factual verification; do not claim to have watched "
+        "a video, viewed a photo, or verified its licence from metadata alone.\n"
+        "- **Legacy text research only (not for presenting dedicated media):**\n"
         "- The 'read_web_page' tool will return Markdown images (e.g., ![Alt](url)).\n"
         "- **DO NOT remove these links.** Pass them through to the user so they can see the context.\n"
         "- If a video link appears (e.g., YouTube), explicitly mention it: 'I found a relevant video: [Title]'.\n"
@@ -47,7 +80,7 @@ LEVEL_3_WEB_USE_INSTRUCTIONS = {
     # 5. PARALLELIZATION (CRITICAL FOR SERP)
     "BATCH_OPERATIONS": (
         "### ⚡ PARALLEL EXECUTION RULES:\n"
-        "1. **SERP + READ COMBO:**\n"
+        "1. **TEXT SERP + READ COMBO:**\n"
         "   ✅ perform_web_search → Wait for results → read_web_page on top 3 URLs IN PARALLEL\n"
         "   Example: Issue 3 read_web_page calls simultaneously after getting SERP results\n\n"
         "2. **SEARCH WITHIN PAGES:**\n"
@@ -58,7 +91,7 @@ LEVEL_3_WEB_USE_INSTRUCTIONS = {
         "   ✗ Do NOT batch read_web_page + search_web_page for same URL"
     ),
     "RESEARCH_QUALITY_PROTOCOL": (
-        "### 📊 RESEARCH QUALITY REQUIREMENTS:\n\n"
+        "### 📊 RESEARCH QUALITY REQUIREMENTS (TEXT EVIDENCE ONLY):\n\n"
         "**QUERY CLASSIFICATION:**\n"
         "Classify the query complexity:\n"
         "- TIER 1 (Simple): Single verifiable fact → Minimum 2 sources\n"
@@ -79,7 +112,7 @@ LEVEL_3_WEB_USE_INSTRUCTIONS = {
         "4. Provide sourced final answer"
     ),
     "RESEARCH_PROGRESS_TRACKING": (
-        "### 📈 PROGRESS TRACKING:\n"
+        "### 📈 PROGRESS TRACKING (TEXT EVIDENCE ONLY):\n"
         "Maintain an internal checklist:\n"
         "- [ ] Search completed\n"
         "- [ ] Read source 1\n"
@@ -91,9 +124,9 @@ LEVEL_3_WEB_USE_INSTRUCTIONS = {
     ),
     # 6. CRITICAL STOP RULE (NEW)
     "STOP_RULE": (
-        "### 🛑 STOPPING CRITERIA:\n"
-        "**SEARCH PHASE:**\n"
-        "- perform_web_search returns URLs only - NEVER stop here\n"
+        "### 🛑 STOPPING CRITERIA (TEXT EVIDENCE ONLY):\n"
+        "**SEARCH PHASE (TEXT):**\n"
+        "- For text search, never stop at discovery URLs\n"
         "- ALWAYS read at least 2-3 top results with read_web_page\n\n"
         "**READING PHASE:**\n"
         "- For factual queries (dates, names, single facts): Stop after confirming from 2 sources\n"
@@ -106,7 +139,7 @@ LEVEL_3_WEB_USE_INSTRUCTIONS = {
         "- Cite each claim with [Source N] notation"
     ),
     "POST_EXECUTION_PROTOCOL": (
-        "### 🎯 AFTER COMPLETING TOOL CALLS:\n"
+        "### 🎯 AFTER COMPLETING TEXT RESEARCH TOOL CALLS:\n"
         "When you finish using tools, you MUST:\n\n"
         "1. **SYNTHESIS SECTION** (Always include):\n"
         "   'Based on the sources reviewed:'\n"

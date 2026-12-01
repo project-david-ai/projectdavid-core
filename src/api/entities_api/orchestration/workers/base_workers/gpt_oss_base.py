@@ -422,6 +422,16 @@ class GptOssBaseWorker(
             # ------------------------------------------------------------------
             # 8. STREAM LOOP
             # ------------------------------------------------------------------
+            # A provider may emit final-channel prose before a later tool call.
+            # For ordinary web-enabled turns, hold only answer content until
+            # routing is resolved. Research and non-web streams keep their
+            # existing lifecycle and token delivery.
+            defer_web_content = bool(
+                web_access_setting
+                and not self.is_deep_research
+                and not research_worker_setting
+                and not getattr(self, "_research_output_role", None)
+            )
             structured_tool_calls: List[Dict[str, Any]] = []
             async for chunk in self._provider_deltas(raw_stream, run_id):
                 if stop_event.is_set():
@@ -442,7 +452,9 @@ class GptOssBaseWorker(
                     chunk, current_block, accumulated, assistant_reply, decision_buffer
                 )
 
-                if should_skip:
+                if should_skip or (
+                    defer_web_content and chunk.get("type") == "content"
+                ):
                     continue
 
                 yield json.dumps(chunk)
@@ -613,6 +625,9 @@ class GptOssBaseWorker(
             defer_research_final = bool(
                 getattr(self, "_research_output_role", None) and not tool_calls_batch
             )
+            if defer_web_content and stop_event.is_set():
+                raise asyncio.CancelledError()
+
             if message_to_save and not defer_research_final:
                 await self.finalize_conversation(
                     message_to_save, thread_id, self.assistant_id, run_id
@@ -622,6 +637,17 @@ class GptOssBaseWorker(
                 await self._native_exec.update_run_status(run_id, final_status)
 
             if not tool_calls_batch and not defer_research_final:
+                # Emit the same answer that was persisted, once. Tool-bearing
+                # turns persist only their manifest and never publish their
+                # speculative prose. A failed save must not release content.
+                if defer_web_content and assistant_reply:
+                    yield json.dumps(
+                        {
+                            "type": "content",
+                            "content": assistant_reply,
+                            "run_id": run_id,
+                        }
+                    )
                 yield json.dumps(
                     {"type": "status", "status": "complete", "run_id": run_id}
                 )
