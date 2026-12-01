@@ -383,12 +383,36 @@ class GptOssBaseWorker(
                 _top_p,
             )
 
+            # A provider may emit final-channel prose before a later tool call.
+            # For ordinary web-enabled turns, hold only answer content until
+            # routing is resolved. Research and non-web streams keep their
+            # existing lifecycle and token delivery.
+            # Native web_search registration does not set the legacy
+            # web_access flag. Use the actual functions exposed to the provider.
+            native_web_search = any(
+                tool.get("function", {}).get("name") == "perform_web_search"
+                for tool in (extracted_tools or [])
+            )
+            defer_web_content = bool(
+                (web_access_setting or native_web_search)
+                and not self.is_engineer
+                and not junior_engineer_setting
+                and not self.is_deep_research
+                and not research_worker_setting
+                and not getattr(self, "_research_output_role", None)
+            )
+            # Together's existing Harmony policy also applies to ordinary native
+            # web turns. Keep other providers and non-web roles unchanged.
+            ordinary_web_wire = bool(
+                defer_web_content and native_web_search and self.RECOVER_TOGETHER_WIRE
+            )
+            harmony_turn = bool(
+                self.is_deep_research or research_worker_setting or ordinary_web_wire
+            )
+
             # Harmony action boundaries apply to research synthesis as well as
             # tool-bearing turns. Enable explicit stops per provider.
-            harmony_stop = bool(
-                self.EXPLICIT_HARMONY_STOP
-                and (self.is_deep_research or research_worker_setting)
-            )
+            harmony_stop = bool(self.EXPLICIT_HARMONY_STOP and harmony_turn)
             stop_kwargs = {"stop": ["<|call|>", "<|return|>"]} if harmony_stop else {}
             if harmony_stop:
                 LOG.info("OSS_HARMONY_STOP_REQUEST run=%s model=%s", run_id, model)
@@ -405,9 +429,7 @@ class GptOssBaseWorker(
             )
 
             wire_capture = None
-            if self.CAPTURE_RESEARCH_WIRE and (
-                self.is_deep_research or research_worker_setting
-            ):
+            if self.CAPTURE_RESEARCH_WIRE and harmony_turn:
                 from entities_api.clients.gpt_oss_wire import GptOssWireCapture
 
                 wire_capture = GptOssWireCapture(
@@ -422,16 +444,6 @@ class GptOssBaseWorker(
             # ------------------------------------------------------------------
             # 8. STREAM LOOP
             # ------------------------------------------------------------------
-            # A provider may emit final-channel prose before a later tool call.
-            # For ordinary web-enabled turns, hold only answer content until
-            # routing is resolved. Research and non-web streams keep their
-            # existing lifecycle and token delivery.
-            defer_web_content = bool(
-                web_access_setting
-                and not self.is_deep_research
-                and not research_worker_setting
-                and not getattr(self, "_research_output_role", None)
-            )
             structured_tool_calls: List[Dict[str, Any]] = []
             async for chunk in self._provider_deltas(raw_stream, run_id):
                 if stop_event.is_set():
