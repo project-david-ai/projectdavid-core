@@ -1,3 +1,10 @@
+## [1.67.1](https://github.com/project-david-ai/projectdavid-core/compare/v1.67.0...v1.67.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **inference:** preserve assistant hyperparameter configuration ([cd56186](https://github.com/project-david-ai/projectdavid-core/commit/cd56186078cb82be7874f57ba290da3175230338))
+
 # [1.67.0](https://github.com/project-david-ai/projectdavid-core/compare/v1.66.1...v1.67.0) (2026-12-01)
 
 
