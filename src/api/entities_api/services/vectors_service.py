@@ -56,13 +56,15 @@ class VectorStoreDBService:
         vector_size: int,
         distance_metric: str,
         config: Optional[dict] = None,
+        *,
+        collection_name: str,
     ) -> ValidationInterface.VectorStoreRead:
         """Creates the VectorStore metadata record in the database."""
         new_store = VectorStore(
             id=shared_id,
             name=name,
             user_id=user_id,
-            collection_name=shared_id,
+            collection_name=collection_name,
             vector_size=vector_size,
             distance_metric=distance_metric,
             config=config or {},

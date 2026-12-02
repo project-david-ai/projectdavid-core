@@ -22,6 +22,12 @@ from src.api.entities_api.services.ingestion.lifecycle import (
     Status,
     StoreStatus,
 )
+from src.api.entities_api.services.ingestion.store_deletion import (
+    begin_store_deletion,
+    finish_store_deletion,
+    new_collection_name,
+    validate_store_config,
+)
 from src.api.entities_api.services.ingestion.visibility import query_visible_store
 from src.api.entities_api.services.vector_runtime.base_vector_store import (
     StoreExistsError,
@@ -87,6 +93,13 @@ def _require_store_access(
     return store
 
 
+def _lock_store_for_write(db, store, store_id):
+    locked = _storage_call(lock_active_store, db, store.user_id, store_id)
+    if locked.collection_name != store.collection_name:
+        raise HTTPException(status_code=404, detail="Vector store not found.")
+    return locked
+
+
 # ── Vector Store CRUD ─────────────────────────────────────────────────────────
 
 
@@ -125,11 +138,17 @@ def create_vector_store(
         owner_id,
         auth_key.user_id,
     )
+    require_mutable_user(db, owner_id)
+    _storage_call(validate_store_config, data.config)
     service = VectorStoreDBService(db)
+    if service.get_vector_store_by_id(data.shared_id) is not None:
+        raise HTTPException(status_code=409, detail="Vector store already exists.")
     runtime = get_vector_runtime()
+    collection_name = new_collection_name()
+    log.info("Allocating collection %s for store %s", collection_name, data.shared_id)
     _storage_call(
         runtime.create_store,
-        store_name=data.shared_id,
+        store_name=collection_name,
         vector_size=data.vector_size,
         distance=data.distance_metric,
     )
@@ -141,16 +160,23 @@ def create_vector_store(
             vector_size=data.vector_size,
             distance_metric=data.distance_metric,
             config=data.config,
+            collection_name=collection_name,
         )
     except Exception as exc:
-        try:
-            runtime.delete_store(data.shared_id)
-        except Exception:
-            log.exception("Failed to compensate vector collection creation")
+        # Only a definite uniqueness conflict proves that our new physical
+        # collection cannot be referenced by a committed store. An ambiguous
+        # commit must not be compensated by deleting possibly live data.
         if isinstance(exc, DatabaseConflictError):
+            try:
+                runtime.delete_store(collection_name)
+            except Exception:
+                log.exception("Failed to compensate vector collection creation")
             raise HTTPException(
                 status_code=409, detail="Vector store already exists."
             ) from exc
+        log.error(
+            "Collection metadata creation unconfirmed | collection=%s", collection_name
+        )
         raise HTTPException(
             status_code=500, detail="Vector store metadata creation failed."
         ) from exc
@@ -237,7 +263,8 @@ def get_vector_store(
         "`status=deleted`. The DB record and Qdrant collection are preserved and can be "
         "restored. The store becomes invisible to all normal read/write paths immediately.\n\n"
         "- **Hard-delete** (`permanent=true`) → permanently destroys the DB record and the "
-        "backing Qdrant collection. This action is irreversible."
+        "backing Qdrant collection. Irreversible deletion intent is committed before "
+        "collection cleanup; failed cleanup is retried against the hidden store."
     ),
 )
 def delete_vector_store(
@@ -261,15 +288,42 @@ def delete_vector_store(
         store.user_id != auth_key.user_id and not _is_admin(auth_key.user_id, db)
     ):
         raise HTTPException(status_code=404, detail="Vector store not found.")
+
+    def remove_collection(name):
+        result = get_vector_runtime().delete_store(name)
+        return result.get("status") in {"deleted", "absent"}
+
     try:
+        started = _storage_call(
+            begin_store_deletion,
+            db,
+            store.user_id,
+            vector_store_id,
+            store.collection_name,
+            permanent=permanent,
+        )
+        if not started:
+            raise HTTPException(status_code=404, detail="Vector store not found.")
+        # Irreversible intent is durable BEFORE any external delete request.
+        db.commit()
         if permanent:
-            _storage_call(get_vector_runtime().delete_store, store.collection_name)
-            service.permanently_delete_vector_store(vector_store_id)
-        else:
-            service.mark_vector_store_deleted(vector_store_id)
-    except VectorStoreDBError as exc:
+            _storage_call(
+                finish_store_deletion,
+                db,
+                store.user_id,
+                vector_store_id,
+                store.collection_name,
+                remove_collection=remove_collection,
+            )
+            db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        log.error("Vector store metadata deletion failed: %s", exc)
         raise HTTPException(
-            status_code=500, detail="Vector store metadata deletion failed."
+            status_code=503, detail="Vector store deletion could not be confirmed."
         ) from exc
 
 
@@ -288,7 +342,8 @@ def add_file(
     auth_key: ApiKeyModel = Depends(get_api_key),
 ):
     service = VectorStoreDBService(db)
-    _require_store_access(vector_store_id, db, auth_key, service)
+    store = _require_store_access(vector_store_id, db, auth_key, service)
+    _lock_store_for_write(db, store, vector_store_id)
     return service.create_vector_store_file(
         vector_store_id=vector_store_id,
         file_id=file_data.file_id,
@@ -327,7 +382,7 @@ def delete_file(
     store = _require_store_access(vector_store_id, db, auth_key, service)
     # The path endpoint addresses unmanaged vectors only. A managed document
     # must be detached by its association ID, never by a payload path.
-    locked_store = _storage_call(lock_active_store, db, store.user_id, vector_store_id)
+    locked_store = _lock_store_for_write(db, store, vector_store_id)
     _storage_call(
         get_vector_runtime().delete_file_from_store,
         locked_store.collection_name,
@@ -427,6 +482,7 @@ def upsert_vectors(
 ):
     service = VectorStoreDBService(db)
     store = _require_store_access(vector_store_id, db, auth_key, service)
+    store = _lock_store_for_write(db, store, vector_store_id)
     if any(len(v) != store.vector_size for v in data.vectors):
         raise HTTPException(
             status_code=422, detail="Vector dimensions do not match store."
@@ -468,6 +524,8 @@ def upsert_vectors(
             raise HTTPException(
                 status_code=500, detail="File metadata creation failed."
             ) from exc
+    if not data.file:
+        db.commit()
     return VectorUpsertResult(
         status="success", points_inserted=result["points_inserted"], file=record
     )

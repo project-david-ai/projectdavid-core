@@ -1,19 +1,20 @@
-# src/api/entities_api/cli/purge_soft_deleted_vector_stores.py
+# src/api/entities_api/daemons/purge_soft_deleted_vector_stores.py
 #!/usr/bin/env python3
 """
 purge_soft_deleted_vector_stores.py
 ────────────────────────────────────
 Hard-purges VectorStore records that have been soft-deleted (deleted_at IS NOT NULL)
-and whose grace period has elapsed.
+and whose grace period has elapsed, or whose permanent deletion intent was
+already committed.
 
 Soft-delete stamps deleted_at and sets status=deleted but intentionally preserves
 the Qdrant collection so that a restore is possible within the grace window.  This
 daemon performs the final irreversible destruction once that window closes.
 
-Deletion order (safest first):
-  a. Destroy the Qdrant collection  (vector data)
-  b. Hard-delete VectorStoreFile rows
-  c. Hard-delete VectorStore row
+Deletion order:
+  a. Lock and revalidate the store; commit permanent deletion intent
+  b. Reacquire the tenant/store lock and confirm Qdrant collection absence
+  c. Hard-delete association and store rows in one transaction
 
 Usage
   DRY_RUN=true python purge_soft_deleted_vector_stores.py --once
@@ -34,13 +35,20 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime
 
 from dotenv import load_dotenv
 
 load_dotenv()
-from entities_api.db.database import SessionLocal, wait_for_databases
-from sqlalchemy import text
+from sqlalchemy import or_, select
+
+from src.api.entities_api.db.database import SessionLocal, wait_for_databases
+from src.api.entities_api.models.models import VectorStore
+from src.api.entities_api.services.ingestion.lifecycle import StoreStatus
+from src.api.entities_api.services.ingestion.store_deletion import (
+    PURGE_INTENT,
+    begin_store_deletion,
+    finish_store_deletion,
+)
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 
@@ -103,86 +111,63 @@ def delete_qdrant_collection(collection_name: str) -> bool:
 
 def purge_soft_deleted(session) -> tuple[int, int]:
     """
-    Find VectorStore rows that are soft-deleted and past the grace period.
-    Destroy the Qdrant collection, then hard-delete the DB records.
+    Find expired soft deletions and committed permanent deletion intents.
+    Revalidate under lock before recording irreversible intent and cleaning up.
 
     Returns (stores_attempted, stores_deleted).
     """
     grace_cutoff = int(time.time() - GRACE_HOURS * 3600)
 
     rows = session.execute(
-        text(
-            """
-            SELECT id               AS store_id,
-                   name             AS name,
-                   collection_name  AS collection_name,
-                   deleted_at       AS deleted_at
-            FROM   vector_stores
-            WHERE  deleted_at IS NOT NULL
-              AND  deleted_at < :cutoff
-            """
-        ),
-        {"cutoff": grace_cutoff},
-    ).fetchall()
-
-    if not rows:
-        log.info("No soft-deleted vector stores past grace period.")
-        return 0, 0
-
-    log.info(
-        "Found %d soft-deleted vector store(s) past the %dh grace period.",
-        len(rows),
-        GRACE_HOURS,
-    )
-
-    attempted = 0
-    deleted = 0
-
-    for row in rows:
-        store_id = row.store_id
-        name = row.name
-        collection_name = row.collection_name
-        deleted_at = datetime.utcfromtimestamp(row.deleted_at)
-
-        log.info(
-            "Purging | id=%s | name=%s | collection=%s | deleted_at=%s",
-            store_id,
-            name,
-            collection_name,
-            deleted_at,
+        select(VectorStore.user_id, VectorStore.id, VectorStore.collection_name).where(
+            VectorStore.status == StoreStatus.deleted,
+            VectorStore.deleted_at.is_not(None),
+            or_(
+                VectorStore.deleted_at < grace_cutoff,
+                VectorStore.config[PURGE_INTENT].as_boolean().is_(True),
+            ),
         )
-        attempted += 1
-
-        # 1. Qdrant collection first — safe even if DB step later fails
-        qdrant_ok = delete_qdrant_collection(collection_name)
-        if not qdrant_ok:
-            log.warning(
-                "Collection cleanup incomplete; retaining DB locators | store_id=%s",
+    ).all()
+    # Discovery is only a snapshot; every candidate is revalidated under lock.
+    session.rollback()
+    attempted = deleted = 0
+    for owner_id, store_id, collection_name in rows:
+        try:
+            started = begin_store_deletion(
+                session,
+                owner_id,
                 store_id,
+                collection_name,
+                permanent=True,
+                cutoff=grace_cutoff,
+                dry_run=DRY_RUN,
             )
-            session.rollback()
-            continue
-
-        # 2. DB hard-delete (VectorStoreFile CASCADE-deletes with VectorStore)
-        if not DRY_RUN:
-            try:
-                session.execute(
-                    text("DELETE FROM vector_store_files WHERE vector_store_id = :sid"),
-                    {"sid": store_id},
-                )
-                session.execute(
-                    text("DELETE FROM vector_stores WHERE id = :sid"),
-                    {"sid": store_id},
-                )
-                session.commit()
-                log.info("DB records removed | store_id=%s", store_id)
-                deleted += 1
-            except Exception as exc:
+            if not started:
                 session.rollback()
-                log.error("DB deletion failed | store_id=%s | %s", store_id, exc)
-        else:
-            log.info("[DRY_RUN] Would remove DB records for store_id=%s", store_id)
-            deleted += 1
+                continue
+            attempted += 1
+            if DRY_RUN:
+                session.rollback()
+                log.info("[DRY_RUN] Would purge vector store %s", store_id)
+                deleted += 1
+                continue
+            session.commit()
+            if finish_store_deletion(
+                session,
+                owner_id,
+                store_id,
+                collection_name,
+                remove_collection=delete_qdrant_collection,
+            ):
+                session.commit()
+                deleted += 1
+            else:
+                session.rollback()
+        except Exception as exc:
+            session.rollback()
+            log.warning(
+                "Collection cleanup incomplete | store_id=%s | %s", store_id, exc
+            )
 
     return attempted, deleted
 
