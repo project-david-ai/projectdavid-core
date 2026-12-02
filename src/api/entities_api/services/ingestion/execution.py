@@ -1,5 +1,6 @@
 """One claimed ingestion operation. Not an active worker or public endpoint."""
 
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -46,16 +47,37 @@ def download_source(lifecycle, claim, destination):
     lifecycle.heartbeat(claim)
 
 
-def execute_claim(lifecycle, claim, runtime, writer, *, downloader=download_source):
+@dataclass
+class ExecutionDrain:
+    """Positive local cleanup evidence; uncertainty is never auto-cleared."""
+
+    local_clean: bool = False
+    remote_uncertain: bool = False
+
+    @property
+    def confirmed(self):
+        return self.local_clean and not self.remote_uncertain
+
+
+def execute_claim(
+    lifecycle, claim, runtime, writer, *, downloader=download_source, drain=None
+):
     """Process a claim; caller handles failures, retries and worker drain."""
+    if drain is None:
+        drain = ExecutionDrain()
+    drain.local_clean = True  # No workspace exists yet.
     if runtime.identity != claim.embedding_model:
         raise ValueError("Embedding identity mismatch.")
     suffix = source_suffix(claim.filename)
     count = 0
-    with TemporaryDirectory(prefix="pd-ingest-") as directory:
-        destination = Path(directory) / ("document" + suffix)
+    drain.local_clean = False
+    workspace = TemporaryDirectory(prefix="pd-ingest-")
+    try:
+        destination = Path(workspace.name) / ("document" + suffix)
         lifecycle.heartbeat(claim)
+        drain.remote_uncertain = True
         downloader(lifecycle, claim, destination)
+        drain.remote_uncertain = False
         batch = []
 
         def flush():
@@ -63,7 +85,9 @@ def execute_claim(lifecycle, claim, runtime, writer, *, downloader=download_sour
             lifecycle.heartbeat(claim)
             vectors = runtime.encode([chunk.text for chunk in batch])
             with lifecycle.fence(claim):
+                drain.remote_uncertain = True
                 writer.write(claim, count, batch, vectors)
+                drain.remote_uncertain = False
             count += len(batch)
             batch.clear()
 
@@ -73,6 +97,9 @@ def execute_claim(lifecycle, claim, runtime, writer, *, downloader=download_sour
                 flush()
         if batch:
             flush()
+    finally:
+        workspace.cleanup()
+        drain.local_clean = True
     # Delete local source bytes before publishing completion.
     lifecycle.complete(claim, count, writer.count)
     return count
