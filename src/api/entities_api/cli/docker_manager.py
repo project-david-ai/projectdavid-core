@@ -105,6 +105,8 @@ class DockerManager:
     _GENERATED_ENV_VALUES: dict[str, Callable[[], str]] = {
         "PROJECT_DAVID_CREDENTIAL_KEY": (lambda: Fernet.generate_key().decode("ascii")),
         "PROJECT_DAVID_PROVIDER_KEY_HMAC_KEY": (lambda: secrets.token_hex(32)),
+        "INGESTION_QUERY_TOKEN": (lambda: secrets.token_hex(32)),
+        "SEARXNG_SECRET_KEY": (lambda: secrets.token_hex(32)),
     }
 
     _ENV_FILE = ".env"
@@ -140,6 +142,7 @@ class DockerManager:
         "DEFAULT_SECRET_KEY",
         "SMBCLIENT_PASSWORD",
         "SEARXNG_SECRET_KEY",
+        "INGESTION_QUERY_TOKEN",
     ]
 
     _GENERATED_TOOL_IDS = [
@@ -208,6 +211,7 @@ class DockerManager:
         "SMBCLIENT_SHARE": "cosmic_share",
         "SMBCLIENT_USERNAME": "samba_user",
         "SMBCLIENT_PORT": "445",
+        "INGESTION_CPU_THREADS": "4",
         "LOG_LEVEL": "INFO",
         "PYTHONUNBUFFERED": "1",
     }
@@ -286,6 +290,7 @@ class DockerManager:
             "TOOL_WEB_SEARCH",
             "TOOL_COMPUTER",
         ],
+        "Native Vector Ingestion": ["INGESTION_QUERY_TOKEN", "INGESTION_CPU_THREADS"],
         "Other": ["LOG_LEVEL", "PYTHONUNBUFFERED"],
     }
 
@@ -795,6 +800,14 @@ class DockerManager:
                 "expected a nonzero 32-byte hexadecimal key. "
                 "Refusing startup without rotating existing secrets."
             )
+            failed = True
+
+        ingestion_token = os.environ.get("INGESTION_QUERY_TOKEN", "")
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", ingestion_token) is None
+            or ingestion_token == "0" * 64
+        ):
+            self.log.error("Invalid INGESTION_QUERY_TOKEN; refusing startup.")
             failed = True
 
         if failed:

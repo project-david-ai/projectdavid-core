@@ -1,0 +1,16 @@
+# Limit this image's context without changing other Core images.
+**
+!ingestion_reqs_hashed.txt
+!src/
+!src/__init__.py
+!src/api/
+!src/api/__init__.py
+!src/api/entities_api/
+!src/api/entities_api/**
+!docker/
+!docker/ingestion/
+!docker/ingestion/supervisord.conf
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/.git/

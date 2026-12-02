@@ -272,6 +272,9 @@ services:
       - DATABASE_URL=${DATABASE_URL}
       - SANDBOX_SERVER_URL=http://sandbox:8000
       - QDRANT_URL=http://qdrant:6333
+      - INGESTION_EMBEDDING_MODEL=microsoft/harrier-oss-v1-0.6b@f9b9dc8d367d443f2479d27aa5d8d2850c0774ee
+      - INGESTION_QUERY_URL=http://ingestion-worker:9011
+      - INGESTION_QUERY_TOKEN=${INGESTION_QUERY_TOKEN:?Generate the internal ingestion token}
       - REDIS_URL=redis://redis:6379/0
       - BROWSER_WS_ENDPOINT=ws://browser:3000
       - DEFAULT_SECRET_KEY=${DEFAULT_SECRET_KEY}
@@ -287,6 +290,13 @@ services:
       - SHARED_PATH=/app/shared_data
       - ASSISTANTS_BASE_URL=http://api:9000
       - DOWNLOAD_BASE_URL=http://api:9000/v1/files/download
+    # API entrypoint completes Alembic before Uvicorn binds this port.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 9000), 2).close()"]
+      interval: 5s
+      timeout: 3s
+      start_period: 60s
+      retries: 30
     ports:
       - "9000:9000"
     volumes:
@@ -306,6 +316,29 @@ services:
       searxng:
         condition: service_started
       otel-collector:
+        condition: service_started
+    networks:
+      - my_custom_network
+
+  ingestion-worker:
+    image: thanosprime/projectdavid-core-ingestion-worker:${INGESTION_IMAGE_TAG:?Set the published ingestion image tag}
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - QDRANT_URL=http://qdrant:6333
+      - SMBCLIENT_SERVER=${SMBCLIENT_SERVER:-samba}
+      - SMBCLIENT_SHARE=${SMBCLIENT_SHARE:-cosmic_share}
+      - SMBCLIENT_USERNAME=${SMBCLIENT_USERNAME:-samba_user}
+      - SMBCLIENT_PASSWORD=${SMBCLIENT_PASSWORD}
+      - INGESTION_EMBEDDING_MODEL=microsoft/harrier-oss-v1-0.6b@f9b9dc8d367d443f2479d27aa5d8d2850c0774ee
+      - INGESTION_QUERY_TOKEN=${INGESTION_QUERY_TOKEN:?Generate the internal ingestion token}
+      - INGESTION_CPU_THREADS=${INGESTION_CPU_THREADS:-4}
+    depends_on:
+      api:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      samba:
         condition: service_started
     networks:
       - my_custom_network
@@ -409,7 +442,7 @@ networks:
     driver: bridge
 """
 
-    output_path.write_text(compose_yaml)
+    output_path.write_text(compose_yaml, encoding="utf-8")
     print("✅  docker-compose.yml generated (ai and training are opt-in profiles).")
 
 
