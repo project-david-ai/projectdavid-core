@@ -16,11 +16,11 @@ from src.api.entities_api.db.database import SessionLocal
 from src.api.entities_api.models.models import File, VectorStore, VectorStoreFile
 from src.api.entities_api.services.erasure_state import require_mutable_user
 
+from .embeddings import MODEL_IDENTITY, VECTOR_SIZE
+
 Status = VectorStoreFile.__table__.c.status.type.enum_class
 StoreStatus = VectorStore.__table__.c.status.type.enum_class
 MAX_SOURCE_BYTES = 100 * 1024 * 1024
-
-from .embeddings import MODEL_IDENTITY, VECTOR_SIZE
 
 
 class IngestionConflict(RuntimeError):
