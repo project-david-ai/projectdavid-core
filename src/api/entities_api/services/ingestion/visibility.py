@@ -71,6 +71,16 @@ def visibility_filter(generations, caller_filters=None):
     return {"must": required}
 
 
+def store_identity(store):
+    """Immutable physical and embedding identity for a two-phase text search."""
+    return (
+        store.collection_name,
+        store.embedding_model,
+        store.vector_size,
+        store.distance_metric,
+    )
+
+
 def query_visible_store(
     manager,
     *,
@@ -79,6 +89,7 @@ def query_visible_store(
     query_vector,
     filters=None,
     session_factory=SessionLocal,
+    expected_identity=None,
     **query_options,
 ):
     """Hold the owner/store transaction through the synchronous Qdrant read.
@@ -100,6 +111,8 @@ def query_visible_store(
             or store.status != StoreStatus.active
         ):
             raise IngestionConflict("Vector store unavailable.")
+        if expected_identity is not None and store_identity(store) != expected_identity:
+            raise IngestionConflict("Vector store identity changed during encoding.")
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         generations = published_generations(db, store.id, owner_id, now)
         return manager.query_store(

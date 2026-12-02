@@ -37,6 +37,10 @@ from src.api.entities_api.services.ingestion.store_deletion import (
     new_collection_name,
     validate_store_config,
 )
+from src.api.entities_api.services.ingestion.text_search import (
+    TextSearch,
+    query_text_store,
+)
 from src.api.entities_api.services.ingestion.visibility import query_visible_store
 from src.api.entities_api.services.vector_runtime.base_vector_store import (
     StoreExistsError,
@@ -601,24 +605,38 @@ def upsert_vectors(
 
 @router.post("/vector-stores/{vector_store_id}/search", response_model=list[VectorHit])
 def search_vectors(
-    data: VectorSearch,
+    data: VectorSearch | TextSearch,
     vector_store_id: str,
     db: Session = Depends(get_db),
     auth_key: ApiKeyModel = Depends(get_api_key),
 ):
     service = VectorStoreDBService(db)
     store = _require_store_access(vector_store_id, db, auth_key, service)
-    if len(data.query_vector) != store.vector_size:
-        raise HTTPException(
-            status_code=422, detail="Query dimensions do not match store."
+    if isinstance(data, TextSearch):
+        owner_id, collection_name = store.user_id, store.collection_name
+        # Read-only HTTP authorization transaction: release the snapshot before
+        # calling the encoder, which independently acquires the tenant lock.
+        db.rollback()
+        hits = _storage_call(
+            query_text_store,
+            get_vector_runtime(),
+            owner_id=owner_id,
+            store_id=vector_store_id,
+            data=data,
+            expected_collection=collection_name,
         )
-    hits = _storage_call(
-        query_visible_store,
-        get_vector_runtime(),
-        owner_id=store.user_id,
-        store_id=vector_store_id,
-        **data.model_dump(),
-    )
+    else:
+        if len(data.query_vector) != store.vector_size:
+            raise HTTPException(
+                status_code=422, detail="Query dimensions do not match store."
+            )
+        hits = _storage_call(
+            query_visible_store,
+            get_vector_runtime(),
+            owner_id=store.user_id,
+            store_id=vector_store_id,
+            **data.model_dump(),
+        )
     return [
         {
             **hit,

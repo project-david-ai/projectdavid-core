@@ -51,7 +51,7 @@ def agent(monkeypatch):
         ]
     )
     monkeypatch.setattr(mixin_module, "VectorStoreManager", lambda: manager)
-    monkeypatch.setattr(mixin_module, "query_visible_store", query)
+    monkeypatch.setattr(mixin_module, "query_text_store", query)
     monkeypatch.setattr(mixin_module, "run_tracked_sync", inline_sync)
     return SimpleNamespace(
         worker=worker,
@@ -71,16 +71,14 @@ async def search(agent):
 @pytest.mark.asyncio
 async def test_agent_uses_run_owner_and_publication(agent):
     await search(agent)
-    agent.native.get_vector_store.assert_awaited_once_with("store", owner_id="owner")
     agent.query.assert_called_once_with(
         agent.manager,
         owner_id="owner",
         store_id="store",
-        query_vector=[0.1] * 384,
-        top_k=5,
-        filters=None,
-        vector_field=None,
+        data=mixin_module.TextSearch(query_text="sample", top_k=5),
     )
+    agent.processor.encode_text.assert_not_called()
+    agent.processor.encode_clip_text.assert_not_called()
     agent.manager.query_store.assert_not_called()
     output = agent.native.submit_tool_output.await_args.kwargs
     assert not output["is_error"]
@@ -103,11 +101,11 @@ async def test_agent_missing_owner_fails_closed(agent, owner):
 
 
 @pytest.mark.asyncio
-async def test_agent_unavailable_store_never_embeds_or_queries(agent):
-    agent.native.get_vector_store.return_value = None
+async def test_agent_unavailable_store_has_no_sdk_or_raw_fallback(agent):
+    agent.query.side_effect = RuntimeError("Vector store unavailable.")
     await search(agent)
     agent.processor.encode_text.assert_not_called()
-    agent.query.assert_not_called()
+    agent.query.assert_called_once()
     agent.manager.query_store.assert_not_called()
     assert agent.native.submit_tool_output.await_args.kwargs["is_error"]
     agent.native.update_action_status.assert_awaited_once_with("action", "failed")
@@ -187,3 +185,16 @@ async def test_native_lookup_quarantine(store_lookup):
     with pytest.raises(HTTPException) as error:
         await service.get_vector_store("store", owner_id="owner")
     assert error.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_agent_searches_each_distinct_store_through_native_boundary(agent):
+    agent.worker._resolve_vector_store_ids.return_value = ["first", "second", "first"]
+    await search(agent)
+    assert [call.kwargs["store_id"] for call in agent.query.call_args_list] == [
+        "first",
+        "second",
+    ]
+    agent.processor.encode_text.assert_not_called()
+    agent.processor.encode_clip_text.assert_not_called()
+    agent.manager.query_store.assert_not_called()

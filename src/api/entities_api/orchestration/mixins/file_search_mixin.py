@@ -8,7 +8,10 @@ from typing import Any, Dict, Optional
 from projectdavid_common import ToolValidator
 from projectdavid_common.validation import StatusEnum
 
-from src.api.entities_api.services.ingestion.visibility import query_visible_store
+from src.api.entities_api.services.ingestion.text_search import (
+    TextSearch,
+    query_text_store,
+)
 from src.api.entities_api.services.logging_service import LoggingUtility
 from src.api.entities_api.services.request_activity import run_tracked_sync
 
@@ -146,7 +149,7 @@ class FileSearchMixin:
             return
 
         try:
-            # 2. Fan out — search every vector store concurrently
+            # 2. Search stores through the bounded native query service
             LOG.info(
                 "FileSearch ▸ Searching %d vector store(s) natively for run %s: %s",
                 len(vector_store_ids),
@@ -165,39 +168,19 @@ class FileSearchMixin:
                     except (ValueError, TypeError):
                         top_k_val = 5
 
-                    # A: Authorize against the persisted run owner, not store metadata.
-                    store_info = await self._native_exec.get_vector_store(
-                        vid, owner_id=owner_id
+                    # The shared boundary authorizes the run owner, captures
+                    # the physical store identity, encodes and rechecks publication.
+                    data = TextSearch(
+                        query_text=query_text,
+                        top_k=top_k_val,
+                        filters=arguments_dict.get("filters"),
                     )
-
-                    if not store_info:
-                        raise RuntimeError("Vector store unavailable.")
-
-                    # B: Local Embedding (Reusing SDK's loaded model to save RAM)
-                    file_processor = self.project_david_client.vectors.file_processor
-                    if store_info.vector_size == 1024:
-                        vec_array = await run_tracked_sync(
-                            file_processor.encode_clip_text, query_text
-                        )
-                        vector_field = "caption_vector"
-                    else:
-                        vec_array = await run_tracked_sync(
-                            file_processor.encode_text, query_text
-                        )
-                        vector_field = None
-
-                    query_vector = vec_array.tolist()
-
-                    # C: Reauthorize and enforce publication in the shared boundary.
                     raw_hits = await run_tracked_sync(
-                        query_visible_store,
+                        query_text_store,
                         vector_manager,
                         owner_id=owner_id,
                         store_id=vid,
-                        query_vector=query_vector,
-                        top_k=top_k_val,
-                        filters=arguments_dict.get("filters"),
-                        vector_field=vector_field,
+                        data=data,
                     )
 
                     for h in raw_hits:
@@ -207,9 +190,11 @@ class FileSearchMixin:
                 except Exception as exc:
                     return vid, None, exc
 
-            outcomes = await asyncio.gather(
-                *[_search_one(vid) for vid in vector_store_ids]
-            )
+            # One encoder slot per worker. Do not fan out requests against
+            # our own capacity, or search the same store twice.
+            outcomes = [
+                await _search_one(vid) for vid in dict.fromkeys(vector_store_ids)
+            ]
 
             # 3. Aggregate results
             aggregated: list = []
