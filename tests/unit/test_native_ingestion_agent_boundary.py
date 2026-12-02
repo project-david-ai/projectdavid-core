@@ -18,6 +18,11 @@ mixin_module = import_module(
 native_module = import_module("src.api.entities_api.services.native_execution_service")
 
 
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
 async def inline_sync(fn, *args, **kwargs):
     return fn(*args, **kwargs)
 
@@ -68,7 +73,7 @@ async def search(agent):
     )
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_agent_uses_run_owner_and_publication(agent):
     await search(agent)
     agent.query.assert_called_once_with(
@@ -88,7 +93,7 @@ async def test_agent_uses_run_owner_and_publication(agent):
     agent.native.update_action_status.assert_awaited_once_with("action", "completed")
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("owner", [None, "", " "])
 async def test_agent_missing_owner_fails_closed(agent, owner):
     agent.worker._run_user_id = owner
@@ -100,7 +105,7 @@ async def test_agent_missing_owner_fails_closed(agent, owner):
     agent.query.assert_not_called()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_agent_unavailable_store_has_no_sdk_or_raw_fallback(agent):
     agent.query.side_effect = RuntimeError("Vector store unavailable.")
     await search(agent)
@@ -111,7 +116,7 @@ async def test_agent_unavailable_store_has_no_sdk_or_raw_fallback(agent):
     agent.native.update_action_status.assert_awaited_once_with("action", "failed")
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_agent_publication_failure_has_no_raw_fallback(agent):
     agent.query.side_effect = RuntimeError("publication unavailable")
     await search(agent)
@@ -155,7 +160,7 @@ def store_lookup(monkeypatch):
         engine.dispose()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_native_lookup_is_tenant_scoped(store_lookup):
     service, _ = store_lookup
     store = await service.get_vector_store("store", owner_id="owner")
@@ -167,7 +172,7 @@ async def test_native_lookup_is_tenant_scoped(store_lookup):
     assert await service.get_vector_store("store", owner_id="") is None
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_native_lookup_quarantine(store_lookup):
     from fastapi import HTTPException
 
@@ -187,7 +192,7 @@ async def test_native_lookup_quarantine(store_lookup):
     assert error.value.status_code == 409
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_agent_searches_each_distinct_store_through_native_boundary(agent):
     agent.worker._resolve_vector_store_ids.return_value = ["first", "second", "first"]
     await search(agent)
