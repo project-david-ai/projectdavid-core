@@ -46,7 +46,9 @@ def validate_embedding_model(identity, size, distance):
         return
     EmbeddingRuntime(identity)  # Constructor validates identity; never loads model.
     if size != VECTOR_SIZE or distance.upper() != "COSINE":
-        raise ValueError("Native stores require 384 dimensions and cosine distance.")
+        raise ValueError(
+            f"Native stores require {VECTOR_SIZE} dimensions and cosine distance."
+        )
     configured = os.environ.get("INGESTION_EMBEDDING_MODEL")
     if not configured or configured != identity:
         raise HTTPException(

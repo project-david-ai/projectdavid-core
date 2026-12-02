@@ -24,6 +24,10 @@ from src.api.entities_api.services.ingestion.activity import require_ingestion_d
 from src.api.entities_api.services.ingestion.association_reconciliation import (
     detach_association,
 )
+from src.api.entities_api.services.ingestion.embeddings import (
+    MODEL_IDENTITY,
+    VECTOR_SIZE,
+)
 from src.api.entities_api.services.ingestion.execution import execute_claim
 from src.api.entities_api.services.ingestion.lifecycle import (
     IngestionLifecycle,
@@ -31,7 +35,7 @@ from src.api.entities_api.services.ingestion.lifecycle import (
     StoreStatus,
 )
 
-IDENTITY = "sentence-transformers/paraphrase-MiniLM-L6-v2@" + "a" * 40
+IDENTITY = MODEL_IDENTITY
 
 
 @pytest.fixture
@@ -68,7 +72,7 @@ def state():
                     user_id="owner",
                     name="store",
                     collection_name="physical",
-                    vector_size=384,
+                    vector_size=VECTOR_SIZE,
                     distance_metric="COSINE",
                     status=StoreStatus.active,
                     embedding_model=IDENTITY,
@@ -106,7 +110,7 @@ def runner(state, *, download=None, encode=None, write=None, executor=None):
     runtime = Mock(identity=IDENTITY)
     runtime.fits.return_value = True
     runtime.encode.side_effect = encode or (
-        lambda texts: [[1.0] + [0.0] * 383 for _ in texts]
+        lambda texts: [[1.0] + [0.0] * (VECTOR_SIZE - 1) for _ in texts]
     )
     writer = Mock()
     writer.write.side_effect = write or (
@@ -217,7 +221,7 @@ def test_worker_detached_during_encode_never_writes_and_drains(state):
     def encode(texts):
         with state[0].begin() as db:
             assert detach_association(db, "owner", "store", state[2])
-        return [[1.0] + [0.0] * 383 for _ in texts]
+        return [[1.0] + [0.0] * (VECTOR_SIZE - 1) for _ in texts]
 
     task, paths, writer = runner(state, encode=encode)
     assert task.run_candidate("owner", state[2])
@@ -300,7 +304,7 @@ def test_worker_quarantined_during_encode_never_writes_and_drains(state):
                     subject_hash=subject_hash("owner"), state="pending", created_at=1
                 )
             )
-        return [[1.0] + [0.0] * 383 for _ in texts]
+        return [[1.0] + [0.0] * (VECTOR_SIZE - 1) for _ in texts]
 
     task, paths, writer = runner(state, encode=encode)
     assert task.run_candidate("owner", state[2])
@@ -314,7 +318,7 @@ def test_worker_stop_during_encode_finishes_claim_without_new_work(state):
 
     def encode(texts):
         stop.set()
-        return [[1.0] + [0.0] * 383 for _ in texts]
+        return [[1.0] + [0.0] * (VECTOR_SIZE - 1) for _ in texts]
 
     task, paths, writer = runner(state, encode=encode)
     task.run(stop)

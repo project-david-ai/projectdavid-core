@@ -14,6 +14,10 @@ from src.api.entities_api.models.models import (
     VectorStoreFile,
 )
 from src.api.entities_api.services.erasure_state import subject_hash
+from src.api.entities_api.services.ingestion.embeddings import (
+    MODEL_IDENTITY,
+    VECTOR_SIZE,
+)
 from src.api.entities_api.services.ingestion.lifecycle import (
     IngestionConflict,
     IngestionLifecycle,
@@ -61,10 +65,10 @@ def state():
                     user_id="user_a",
                     name="a",
                     collection_name="store_a",
-                    vector_size=384,
+                    vector_size=VECTOR_SIZE,
                     distance_metric="COSINE",
                     status=StoreStatus.active,
-                    embedding_model="test-model@revision",
+                    embedding_model=MODEL_IDENTITY,
                     file_count=0,
                 ),
             ]
@@ -197,3 +201,24 @@ def test_quarantine_blocks_fence(state):
         lifecycle.heartbeat(claim)
 
     assert error.value.status_code == 409
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("vector_size", 384),
+        (
+            "embedding_model",
+            "sentence-transformers/paraphrase-MiniLM-L6-v2@" + "a" * 40,
+        ),
+        ("distance_metric", "DOT"),
+    ],
+)
+def test_incompatible_store_cannot_enter_native_ingestion(state, field, value):
+    lifecycle, sessions, _ = state
+    with sessions.begin() as db:
+        setattr(db.get(VectorStore, "store_a"), field, value)
+    with pytest.raises(IngestionConflict):
+        lifecycle.admit("user_a", "store_a", "file_a")
+    with sessions() as db:
+        assert db.get(VectorStore, "store_a").file_count == 0

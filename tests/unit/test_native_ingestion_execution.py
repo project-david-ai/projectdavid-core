@@ -6,34 +6,38 @@ from types import SimpleNamespace
 import pytest
 
 from src.api.entities_api.services.ingestion.embeddings import (
+    BATCH_SIZE,
+    MODEL_IDENTITY,
     MODEL_NAME,
+    MODEL_REVISION,
+    VECTOR_SIZE,
     EmbeddingRuntime,
 )
 from src.api.entities_api.services.ingestion.execution import execute_claim
 from src.api.entities_api.services.ingestion.processor import Chunk, iter_chunks
 from src.api.entities_api.services.ingestion.vector_writer import build_points
 
-IDENTITY = MODEL_NAME + "@" + "a" * 40
+IDENTITY = MODEL_IDENTITY
 
 
 class Model:
     tokenizer = SimpleNamespace(encode=lambda text, **kwargs: list(text) + [0, 0])
 
     def get_sentence_embedding_dimension(self):
-        return 384
+        return VECTOR_SIZE
 
     def get_max_seq_length(self):
         return 18
 
     def encode(self, texts, **kwargs):
         assert kwargs["normalize_embeddings"] is True
-        return [[1.0] + [0.0] * 383 for _ in texts]
+        return [[1.0] + [0.0] * (VECTOR_SIZE - 1) for _ in texts]
 
 
 def runtime():
     def loader(name, **kwargs):
         assert name == MODEL_NAME
-        assert kwargs["revision"] == "a" * 40
+        assert kwargs["revision"] == MODEL_REVISION
         assert kwargs["device"] == "cpu"
         assert kwargs["trust_remote_code"] is False
         return Model()
@@ -56,7 +60,7 @@ def test_embedding_runtime_pins_revision_and_rejects_truncation():
     model = runtime()
     assert model.fits("x" * 16)
     assert not model.fits("x" * 17)
-    assert len(model.encode(["hello"])[0]) == 384
+    assert len(model.encode(["hello"])[0]) == VECTOR_SIZE
     with pytest.raises(ValueError):
         model.encode(["x" * 17])
     with pytest.raises(ValueError):
@@ -107,7 +111,7 @@ def test_generation_point_ids_and_reserved_metadata():
     assert first[0]["payload"]["chunk_index"] == 7
     assert first[0]["payload"]["lines"] == [4]
     with pytest.raises(ValueError):
-        build_points(claim(), 0, chunks, [[float("nan")] * 384])
+        build_points(claim(), 0, chunks, [[float("nan")] * VECTOR_SIZE])
 
 
 def test_execute_batches_fenced_and_removes_temporary_bytes():
@@ -153,7 +157,7 @@ def test_execute_batches_fenced_and_removes_temporary_bytes():
         Lifecycle(), claim(), runtime(), Writer(), downloader=download
     )
     assert count > 32
-    assert all(0 < size <= 32 for size in sizes)
+    assert all(0 < size <= BATCH_SIZE for size in sizes)
     assert [point["payload"]["chunk_index"] for point in points] == list(range(count))
     assert completed == [count]
 

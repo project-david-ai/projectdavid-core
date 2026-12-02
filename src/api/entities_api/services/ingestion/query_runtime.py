@@ -39,9 +39,9 @@ class QueryEncoder:
         # The model is CPU-only and synchronous. Ordinary Exceptions mean the
         # local call returned; BaseException/process interruption is not drain.
         try:
-            if not self.runtime.fits(text):
+            if not self.runtime.fits_query(text):
                 return None, 422
-            vector = self.runtime.encode([text])[0]
+            vector = self.runtime.encode_query(text)
             return (
                 QueryResponse(embedding_model=self.runtime.identity, vector=vector),
                 None,

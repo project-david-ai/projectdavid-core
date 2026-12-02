@@ -20,7 +20,11 @@ from src.api.entities_api.models.models import (
 )
 from src.api.entities_api.services.erasure_state import subject_hash
 from src.api.entities_api.services.ingestion import text_search as search
-from src.api.entities_api.services.ingestion.embeddings import MODEL_NAME
+from src.api.entities_api.services.ingestion.embeddings import (
+    MODEL_IDENTITY,
+    MODEL_NAME,
+    VECTOR_SIZE,
+)
 from src.api.entities_api.services.ingestion.lifecycle import (
     IngestionConflict,
     Status,
@@ -28,7 +32,7 @@ from src.api.entities_api.services.ingestion.lifecycle import (
 )
 from src.api.entities_api.services.ingestion.visibility import visibility_filter
 
-MODEL = MODEL_NAME + "@" + "a" * 40
+MODEL = MODEL_IDENTITY
 
 
 @pytest.fixture
@@ -47,14 +51,14 @@ def state(monkeypatch):
                     user_id="owner",
                     name="store",
                     collection_name="collection",
-                    vector_size=384,
+                    vector_size=VECTOR_SIZE,
                     distance_metric="COSINE",
                     status=StoreStatus.active,
                     embedding_model=MODEL,
                     file_count=0,
                 )
             )
-        encoder = Mock(return_value=[0.1] * 384)
+        encoder = Mock(return_value=[0.1] * VECTOR_SIZE)
         manager = Mock()
         manager.query_store.return_value = [{"id": "point"}]
         monkeypatch.setattr(search, "encode_query", encoder)
@@ -81,7 +85,7 @@ def test_text_search_uses_store_model_and_publication(state):
     )
     state.manager.query_store.assert_called_once_with(
         store_name="collection",
-        query_vector=[0.1] * 384,
+        query_vector=[0.1] * VECTOR_SIZE,
         filters=visibility_filter([], {"must": []}),
         top_k=3,
         score_threshold=0.0,
@@ -136,7 +140,7 @@ def test_text_search_rechecks_identity_after_encoding(state, field, value):
     def encode(**kwargs):
         with state.sessions.begin() as db:
             setattr(db.get(VectorStore, "store"), field, value)
-        return [0.1] * 384
+        return [0.1] * VECTOR_SIZE
 
     state.encoder.side_effect = encode
     with pytest.raises(IngestionConflict):
@@ -152,7 +156,7 @@ def test_text_search_quarantine_after_encoding(state):
                     subject_hash=subject_hash("owner"), state="pending", created_at=1
                 )
             )
-        return [0.1] * 384
+        return [0.1] * VECTOR_SIZE
 
     state.encoder.side_effect = encode
     with pytest.raises(HTTPException) as error:
@@ -194,7 +198,7 @@ def test_text_search_rechecks_publication_after_encoding(state):
     def encode(**kwargs):
         with state.sessions.begin() as db:
             db.get(VectorStoreFile, "association").status = Status.deleted
-        return [0.1] * 384
+        return [0.1] * VECTOR_SIZE
 
     state.encoder.side_effect = encode
     assert query(state) == [{"id": "point"}]

@@ -19,6 +19,10 @@ from src.api.entities_api.models.models import (
     VectorStoreFile,
 )
 from src.api.entities_api.services.erasure_state import subject_hash
+from src.api.entities_api.services.ingestion.embeddings import (
+    MODEL_IDENTITY,
+    VECTOR_SIZE,
+)
 from src.api.entities_api.services.ingestion.lifecycle import (
     IngestionConflict,
     Status,
@@ -32,7 +36,7 @@ from src.api.entities_api.services.ingestion.native_api import (
     validate_embedding_model,
 )
 
-MODEL = "sentence-transformers/paraphrase-MiniLM-L6-v2@" + "a" * 40
+MODEL = MODEL_IDENTITY
 
 
 @pytest.fixture
@@ -68,7 +72,7 @@ def state(monkeypatch):
                     user_id="owner",
                     name="store",
                     collection_name="physical",
-                    vector_size=384,
+                    vector_size=VECTOR_SIZE,
                     distance_metric="COSINE",
                     embedding_model=MODEL,
                     status=StoreStatus.active,
@@ -174,17 +178,20 @@ def test_native_read_and_admission_respect_quarantine(state):
 
 
 def test_model_identity_and_dimensions_are_explicit(state, monkeypatch):
+    validate_embedding_model(None, 384, "COSINE")
     validate_embedding_model(None, 2, "DOT")
-    validate_embedding_model(MODEL, 384, "cosine")
+    with pytest.raises(ValueError):
+        validate_embedding_model(MODEL, 384, "COSINE")
+    validate_embedding_model(MODEL, VECTOR_SIZE, "cosine")
     with pytest.raises(ValueError):
         validate_embedding_model(MODEL, 3, "COSINE")
     with pytest.raises(ValueError):
-        validate_embedding_model(MODEL, 384, "DOT")
+        validate_embedding_model(MODEL, VECTOR_SIZE, "DOT")
     with pytest.raises(ValueError):
-        validate_embedding_model(MODEL.split("@")[0], 384, "COSINE")
+        validate_embedding_model(MODEL.split("@")[0], VECTOR_SIZE, "COSINE")
     monkeypatch.delenv("INGESTION_EMBEDDING_MODEL")
     with pytest.raises(HTTPException) as error:
-        validate_embedding_model(MODEL, 384, "COSINE")
+        validate_embedding_model(MODEL, VECTOR_SIZE, "COSINE")
     assert error.value.status_code == 503
 
 
@@ -266,7 +273,7 @@ def test_http_create_persists_native_model(state, monkeypatch):
     data = SimpleNamespace(
         shared_id="new",
         name="new",
-        vector_size=384,
+        vector_size=VECTOR_SIZE,
         distance_metric="COSINE",
         config={},
         embedding_model=MODEL,

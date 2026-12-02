@@ -15,6 +15,10 @@ from src.api.entities_api.models.models import AccountErasure, User
 from src.api.entities_api.services.erasure_state import subject_hash
 from src.api.entities_api.services.ingestion import query_runtime
 from src.api.entities_api.services.ingestion.activity import require_ingestion_drain
+from src.api.entities_api.services.ingestion.embeddings import (
+    MODEL_IDENTITY,
+    VECTOR_SIZE,
+)
 from src.api.entities_api.services.ingestion.query_client import (
     MAX_QUERY_BYTES,
     QUERY_PATH,
@@ -26,9 +30,9 @@ from src.api.entities_api.services.ingestion.query_runtime import (
     create_query_app,
 )
 
-IDENTITY = "sentence-transformers/paraphrase-MiniLM-L6-v2@" + "a" * 40
+IDENTITY = MODEL_IDENTITY
 TOKEN = "b" * 64
-VECTOR = [1.0] + [0.0] * 383
+VECTOR = [1.0] + [0.0] * (VECTOR_SIZE - 1)
 
 
 @pytest.fixture
@@ -42,8 +46,8 @@ def state(tmp_path):
         with sessions.begin() as db:
             db.add(User(id="owner"))
         runtime = Mock(identity=IDENTITY)
-        runtime.fits.return_value = True
-        runtime.encode.return_value = [VECTOR]
+        runtime.fits_query.return_value = True
+        runtime.encode_query.return_value = VECTOR
         encoder = QueryEncoder(sessions, runtime, worker_id="worker")
         yield SimpleNamespace(
             sessions=sessions,
@@ -73,15 +77,15 @@ def post(state, data=None, token=TOKEN):
 
 
 def test_query_registers_before_encode_and_drains_after(state):
-    def encode(texts):
-        assert texts == ["query"]
+    def encode(text):
+        assert text == "query"
         assert count(state) == 1
         with state.sessions() as db, pytest.raises(HTTPException) as error:
             require_ingestion_drain(db, "owner")
         assert error.value.status_code == 409
-        return [VECTOR]
+        return VECTOR
 
-    state.runtime.encode.side_effect = encode
+    state.runtime.encode_query.side_effect = encode
     result = post(state)
     assert result.status_code == 200
     assert result.json() == {"embedding_model": IDENTITY, "vector": VECTOR}
@@ -91,7 +95,7 @@ def test_query_registers_before_encode_and_drains_after(state):
 def test_query_unauthorized_never_registers_or_encodes(state):
     assert post(state, token="c" * 64).status_code == 401
     assert count(state) == 0
-    state.runtime.fits.assert_not_called()
+    state.runtime.fits_query.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -106,7 +110,7 @@ def test_query_unauthorized_never_registers_or_encodes(state):
 def test_query_rejects_invalid_admission(state, data, code):
     assert post(state, data).status_code == code
     assert count(state) == 0
-    state.runtime.encode.assert_not_called()
+    state.runtime.encode_query.assert_not_called()
 
 
 def test_query_rejects_quarantined_owner(state):
@@ -118,34 +122,34 @@ def test_query_rejects_quarantined_owner(state):
         )
     assert post(state).status_code == 409
     assert count(state) == 0
-    state.runtime.encode.assert_not_called()
+    state.runtime.encode_query.assert_not_called()
 
 
 def test_query_quarantine_during_encoding_still_drains(state):
-    def encode(texts):
+    def encode(text):
         with state.sessions.begin() as db:
             db.add(
                 AccountErasure(
                     subject_hash=subject_hash("owner"), state="pending", created_at=1
                 )
             )
-        return [VECTOR]
+        return VECTOR
 
-    state.runtime.encode.side_effect = encode
+    state.runtime.encode_query.side_effect = encode
     assert post(state).status_code == 200  # Core revalidates before Qdrant retrieval.
     assert count(state) == 0
     assert post(state).status_code == 409
 
 
 def test_query_overlong_token_input_drains_without_encoding(state):
-    state.runtime.fits.return_value = False
+    state.runtime.fits_query.return_value = False
     assert post(state).status_code == 422
     assert count(state) == 0
-    state.runtime.encode.assert_not_called()
+    state.runtime.encode_query.assert_not_called()
 
 
 def test_query_local_error_is_sanitized_and_drains(state):
-    state.runtime.encode.side_effect = RuntimeError("secret document text")
+    state.runtime.encode_query.side_effect = RuntimeError("secret document text")
     result = post(state)
     assert result.status_code == 503
     assert "secret document text" not in result.text
@@ -153,7 +157,7 @@ def test_query_local_error_is_sanitized_and_drains(state):
 
 
 def test_query_interruption_retains_activity(state):
-    state.runtime.encode.side_effect = KeyboardInterrupt()
+    state.runtime.encode_query.side_effect = KeyboardInterrupt()
     with pytest.raises(KeyboardInterrupt):
         state.encoder.encode(QueryRequest(**payload()))
     assert count(state) == 1
@@ -171,7 +175,7 @@ def test_query_busy_rejects_without_activity(state):
     with state.encoder._busy:
         assert post(state).status_code == 503
     assert count(state) == 0
-    state.runtime.encode.assert_not_called()
+    state.runtime.encode_query.assert_not_called()
 
 
 def test_query_body_limit(state):

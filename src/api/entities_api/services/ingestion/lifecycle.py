@@ -20,6 +20,8 @@ Status = VectorStoreFile.__table__.c.status.type.enum_class
 StoreStatus = VectorStore.__table__.c.status.type.enum_class
 MAX_SOURCE_BYTES = 100 * 1024 * 1024
 
+from .embeddings import MODEL_IDENTITY, VECTOR_SIZE
+
 
 class IngestionConflict(RuntimeError):
     """Resource is not eligible or the worker no longer owns the claim."""
@@ -57,8 +59,9 @@ def _eligible(store, source, user_id, now):
         or store.user_id != user_id
         or store.deleted_at is not None
         or store.status != StoreStatus.active
-        or not store.embedding_model
-        or store.vector_size != 384
+        or store.embedding_model != MODEL_IDENTITY
+        or store.vector_size != VECTOR_SIZE
+        or store.distance_metric.upper() != "COSINE"
         or source is None
         or source.user_id != user_id
         or source.deleted_at is not None

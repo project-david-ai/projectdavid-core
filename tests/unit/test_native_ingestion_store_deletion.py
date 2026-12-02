@@ -18,6 +18,10 @@ from src.api.entities_api.models.models import (
     VectorStoreFile,
 )
 from src.api.entities_api.services.erasure_state import subject_hash
+from src.api.entities_api.services.ingestion.embeddings import (
+    MODEL_IDENTITY,
+    VECTOR_SIZE,
+)
 from src.api.entities_api.services.ingestion.lifecycle import (
     IngestionConflict,
     IngestionLifecycle,
@@ -63,10 +67,10 @@ def state():
                         user_id="owner",
                         name=sid,
                         collection_name=f"physical_{sid}",
-                        vector_size=384,
+                        vector_size=VECTOR_SIZE,
                         distance_metric="COSINE",
                         status=StoreStatus.active,
-                        embedding_model="model@revision",
+                        embedding_model=MODEL_IDENTITY,
                         file_count=1,
                         config={"custom": True},
                     )

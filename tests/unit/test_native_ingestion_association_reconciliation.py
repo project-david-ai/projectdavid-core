@@ -22,6 +22,10 @@ from src.api.entities_api.services.ingestion.association_reconciliation import (
     AssociationReconciler,
     detach_association,
 )
+from src.api.entities_api.services.ingestion.embeddings import (
+    MODEL_IDENTITY,
+    VECTOR_SIZE,
+)
 from src.api.entities_api.services.ingestion.lifecycle import (
     IngestionConflict,
     IngestionLifecycle,
@@ -66,10 +70,10 @@ def state():
                         user_id="owner",
                         name=store_id,
                         collection_name=store_id,
-                        vector_size=384,
+                        vector_size=VECTOR_SIZE,
                         distance_metric="COSINE",
                         status=StoreStatus.active,
-                        embedding_model="test@revision",
+                        embedding_model=MODEL_IDENTITY,
                         file_count=2 if store_id == "s1" else 1,
                     )
                 )
