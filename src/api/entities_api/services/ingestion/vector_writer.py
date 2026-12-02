@@ -5,6 +5,7 @@ import math
 from uuid import NAMESPACE_URL, uuid5
 
 from .embeddings import BATCH_SIZE, VECTOR_SIZE
+from .payload_contract import MANAGED_MARKER
 
 
 def point_id(claim, index):
@@ -19,14 +20,18 @@ def point_id(claim, index):
 def build_points(claim, start, chunks, vectors):
     if start < 0 or not 1 <= len(chunks) == len(vectors) <= BATCH_SIZE:
         raise ValueError("Invalid vector batch.")
+
     points = []
+
     for index, (chunk, vector) in enumerate(zip(chunks, vectors), start=start):
         if len(vector) != VECTOR_SIZE or not all(
             math.isfinite(value) for value in vector
         ):
             raise ValueError("Invalid embedding.")
+
         payload = {
             **chunk.metadata,
+            MANAGED_MARKER: True,
             "text": chunk.text,
             "source": claim.source_file_id,
             "source_file_id": claim.source_file_id,
@@ -36,14 +41,17 @@ def build_points(claim, start, chunks, vectors):
             "ingestion_generation": claim.generation,
             "chunk_index": index,
         }
+
         points.append(
             {"id": point_id(claim, index), "vector": vector, "payload": payload}
         )
+
     if (
         len(json.dumps(points, ensure_ascii=True, allow_nan=False).encode("utf-8"))
         > 7 * 1024 * 1024
     ):
         raise ValueError("Vector batch exceeds size limit.")
+
     return points
 
 
@@ -53,7 +61,12 @@ def generation_filter(claim):
     return models.Filter(
         must=[
             models.FieldCondition(
-                key="file_id", match=models.MatchValue(value=claim.association_id)
+                key=MANAGED_MARKER,
+                match=models.MatchValue(value=True),
+            ),
+            models.FieldCondition(
+                key="file_id",
+                match=models.MatchValue(value=claim.association_id),
             ),
             models.FieldCondition(
                 key="ingestion_generation",
@@ -71,11 +84,13 @@ class GenerationWriter:
         from qdrant_client import models
 
         points = build_points(claim, start, chunks, vectors)
+
         result = self.client.upsert(
             collection_name=claim.collection_name,
             points=[models.PointStruct(**point) for point in points],
             wait=True,
         )
+
         if result.status != models.UpdateStatus.COMPLETED:
             raise RuntimeError("Vector write was not confirmed.")
 

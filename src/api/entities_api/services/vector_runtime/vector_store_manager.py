@@ -12,6 +12,10 @@ from qdrant_client import QdrantClient
 from qdrant_client.http import models as qdrant  # unified import
 from qdrant_client.models import Filter
 
+from src.api.entities_api.services.ingestion.payload_contract import (
+    validate_raw_metadata,
+)
+
 from .base_vector_store import (
     BaseVectorStore,
     StoreExistsError,
@@ -142,6 +146,8 @@ class VectorStoreManager(BaseVectorStore):
             raise ValueError(
                 "texts, vectors and metadata must have equal non-zero lengths"
             )
+        validate_raw_metadata(metadata)
+
         v_cfg = self.client.get_collection(store_name).config.params.vectors
         if isinstance(v_cfg, dict):
             if vector_name is None and len(v_cfg) == 1:
