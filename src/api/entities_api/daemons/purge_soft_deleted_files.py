@@ -35,7 +35,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -66,19 +66,27 @@ DRY_RUN: bool = os.getenv("DRY_RUN", "false").lower() == "true"
 
 
 def samba_path(storage_path: str) -> Path:
-    return Path(SHARED_PATH) / storage_path
+    root = Path(SHARED_PATH).resolve()
+    if not DRY_RUN and not root.is_dir():
+        raise ValueError("Samba share root is unavailable.")
+    relative = Path(storage_path)
+    path = root / relative
+    if (
+        relative.is_absolute()
+        or not path.resolve().is_relative_to(root)
+        or path == root
+    ):
+        raise ValueError("Storage path escapes the Samba share.")
+    return path
 
 
 def delete_physical_file(path: Path) -> bool:
-    if not path.exists():
-        log.debug("Physical file already absent: %s", path)
-        return True
     if DRY_RUN:
         log.info("[DRY_RUN] Would delete physical file: %s", path)
         return True
     try:
-        path.unlink()
-        log.debug("Deleted: %s", path)
+        path.unlink(missing_ok=True)
+        log.debug("Deleted or already absent: %s", path)
         return True
     except OSError as exc:
         log.error("Failed to delete %s: %s", path, exc)
@@ -98,7 +106,7 @@ def purge_soft_deleted(session) -> tuple[int, int]:
 
     Returns (files_attempted, files_deleted).
     """
-    grace_cutoff = int((datetime.utcnow() - timedelta(hours=GRACE_HOURS)).timestamp())
+    grace_cutoff = int(time.time() - GRACE_HOURS * 3600)
 
     rows = session.execute(
         text(
@@ -111,6 +119,7 @@ def purge_soft_deleted(session) -> tuple[int, int]:
             JOIN   file_storage fs ON fs.file_id = f.id
             WHERE  f.deleted_at IS NOT NULL
               AND  f.deleted_at < :cutoff
+            ORDER BY f.id, fs.storage_path
             """
         ),
         {"cutoff": grace_cutoff},
@@ -129,10 +138,14 @@ def purge_soft_deleted(session) -> tuple[int, int]:
     attempted = 0
     deleted = 0
 
+    # Keep every locator until every replica has been removed.
+    by_file = {}
     for row in rows:
-        file_id = row.file_id
+        by_file.setdefault(row.file_id, []).append(row)
+
+    for file_id, replicas in by_file.items():
+        row = replicas[0]
         filename = row.filename
-        storage_path = row.storage_path
         deleted_at = datetime.utcfromtimestamp(row.deleted_at)
 
         log.info(
@@ -144,7 +157,19 @@ def purge_soft_deleted(session) -> tuple[int, int]:
         attempted += 1
 
         # 1. Physical bytes first — safe even if DB step later fails
-        phys_ok = delete_physical_file(samba_path(storage_path))
+        try:
+            paths = [samba_path(replica.storage_path) for replica in replicas]
+            phys_ok = all(delete_physical_file(path) for path in paths)
+        except (TypeError, ValueError, OSError, RuntimeError) as exc:
+            log.error("Invalid storage locator | file_id=%s | %s", file_id, exc)
+            phys_ok = False
+        if not phys_ok:
+            log.warning(
+                "Physical cleanup incomplete; retaining DB locators | file_id=%s",
+                file_id,
+            )
+            session.rollback()
+            continue
 
         # 2. DB hard-delete (FileStorage CASCADE-deletes with File)
         if not DRY_RUN:
@@ -159,8 +184,7 @@ def purge_soft_deleted(session) -> tuple[int, int]:
                 )
                 session.commit()
                 log.info("DB records removed | file_id=%s", file_id)
-                if phys_ok:
-                    deleted += 1
+                deleted += 1
             except Exception as exc:
                 session.rollback()
                 log.error("DB deletion failed | file_id=%s | %s", file_id, exc)

@@ -77,20 +77,28 @@ def samba_path(storage_path: str) -> Path:
 
     Example:  "file_abc123_report.pdf"  →  ./shared_data/file_abc123_report.pdf
     """
-    return Path(SHARED_PATH) / storage_path
+    root = Path(SHARED_PATH).resolve()
+    if not DRY_RUN and not root.is_dir():
+        raise ValueError("Samba share root is unavailable.")
+    relative = Path(storage_path)
+    path = root / relative
+    if (
+        relative.is_absolute()
+        or not path.resolve().is_relative_to(root)
+        or path == root
+    ):
+        raise ValueError("Storage path escapes the Samba share.")
+    return path
 
 
 def delete_physical_file(path: Path) -> bool:
     """Remove a file from the filesystem. Returns True on success."""
-    if not path.exists():
-        log.debug("Physical file already absent: %s", path)
-        return True  # already gone — that's fine
     if DRY_RUN:
         log.info("[DRY_RUN] Would delete physical file: %s", path)
         return True
     try:
-        path.unlink()
-        log.debug("Deleted: %s", path)
+        path.unlink(missing_ok=True)
+        log.debug("Deleted or already absent: %s", path)
         return True
     except OSError as exc:
         log.error("Failed to delete %s: %s", path, exc)
@@ -119,6 +127,7 @@ def purge_expired(session) -> tuple[int, int]:
             JOIN   file_storage fs ON fs.file_id = f.id
             WHERE  f.expires_at IS NOT NULL
               AND  f.expires_at < :now
+            ORDER BY f.id, fs.storage_path
             """
         ),
         {"now": now},
@@ -133,21 +142,27 @@ def purge_expired(session) -> tuple[int, int]:
     attempted = 0
     deleted = 0
 
+    # Keep every locator until every replica has been removed.
+    by_file = {}
     for row in rows:
-        file_id = row.file_id
+        by_file.setdefault(row.file_id, []).append(row)
+
+    for file_id, replicas in by_file.items():
+        row = replicas[0]
         filename = row.filename
-        storage_path = row.storage_path
         expires_at = row.expires_at
         purpose = row.purpose
 
         # ─── PROTECTION GUARD ──────────────────────────────────────────
         # Skip files explicitly marked for training or located in the models dir
-        if purpose == "training" or "models/" in (storage_path or ""):
+        if purpose == "training" or any(
+            "models/" in (replica.storage_path or "") for replica in replicas
+        ):
             log.info(
                 "Skipping protected file | id=%s | purpose=%s | path=%s",
                 file_id,
                 purpose,
-                storage_path,
+                [replica.storage_path for replica in replicas],
             )
             continue
         # ───────────────────────────────────────────────────────────────
@@ -161,7 +176,19 @@ def purge_expired(session) -> tuple[int, int]:
         attempted += 1
 
         # 1. Physical deletion first (safe even if DB step fails)
-        phys_ok = delete_physical_file(samba_path(storage_path))
+        try:
+            paths = [samba_path(replica.storage_path) for replica in replicas]
+            phys_ok = all(delete_physical_file(path) for path in paths)
+        except (TypeError, ValueError, OSError, RuntimeError) as exc:
+            log.error("Invalid storage locator | file_id=%s | %s", file_id, exc)
+            phys_ok = False
+        if not phys_ok:
+            log.warning(
+                "Physical cleanup incomplete; retaining DB locators | file_id=%s",
+                file_id,
+            )
+            session.rollback()
+            continue
 
         # 2. DB deletion
         if not DRY_RUN:
@@ -176,8 +203,7 @@ def purge_expired(session) -> tuple[int, int]:
                 )
                 session.commit()
                 log.info("DB records removed | file_id=%s", file_id)
-                if phys_ok:
-                    deleted += 1
+                deleted += 1
             except Exception as exc:
                 session.rollback()
                 log.error("DB deletion failed | file_id=%s | %s", file_id, exc)

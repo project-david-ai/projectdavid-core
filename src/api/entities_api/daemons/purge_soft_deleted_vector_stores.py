@@ -34,7 +34,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from dotenv import load_dotenv
 
@@ -76,10 +76,16 @@ def delete_qdrant_collection(collection_name: str) -> bool:
         return True
     try:
         resp = httpx.delete(url, timeout=10.0)
-        if resp.status_code in (200, 404):
-            # 404 = already gone, that's fine
-            log.debug("Qdrant collection removed (or absent): %s", collection_name)
-            return True
+        if resp.status_code == 404 or (
+            resp.status_code == 200 and resp.json().get("result") is True
+        ):
+            # Confirm absence, rather than treating an HTTP acknowledgement as proof.
+            check = httpx.get(url, timeout=10.0)
+            if check.status_code == 404:
+                log.debug("Qdrant collection removed (or absent): %s", collection_name)
+                return True
+            log.error("Qdrant collection absence not confirmed: %s", collection_name)
+            return False
         log.error(
             "Unexpected Qdrant response deleting %s: %d %s",
             collection_name,
@@ -102,7 +108,7 @@ def purge_soft_deleted(session) -> tuple[int, int]:
 
     Returns (stores_attempted, stores_deleted).
     """
-    grace_cutoff = int((datetime.utcnow() - timedelta(hours=GRACE_HOURS)).timestamp())
+    grace_cutoff = int(time.time() - GRACE_HOURS * 3600)
 
     rows = session.execute(
         text(
@@ -149,6 +155,13 @@ def purge_soft_deleted(session) -> tuple[int, int]:
 
         # 1. Qdrant collection first — safe even if DB step later fails
         qdrant_ok = delete_qdrant_collection(collection_name)
+        if not qdrant_ok:
+            log.warning(
+                "Collection cleanup incomplete; retaining DB locators | store_id=%s",
+                store_id,
+            )
+            session.rollback()
+            continue
 
         # 2. DB hard-delete (VectorStoreFile CASCADE-deletes with VectorStore)
         if not DRY_RUN:
@@ -163,8 +176,7 @@ def purge_soft_deleted(session) -> tuple[int, int]:
                 )
                 session.commit()
                 log.info("DB records removed | store_id=%s", store_id)
-                if qdrant_ok:
-                    deleted += 1
+                deleted += 1
             except Exception as exc:
                 session.rollback()
                 log.error("DB deletion failed | store_id=%s | %s", store_id, exc)

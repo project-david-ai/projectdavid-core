@@ -23,7 +23,7 @@ def load_cli(monkeypatch, name):
     stub.wait_for_databases = Mock()
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
     spec = importlib.util.spec_from_file_location(
-        name, ROOT / "src/api/entities_api/cli" / f"{name}.py"
+        name, ROOT / "src/api/entities_api/daemons" / f"{name}.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
