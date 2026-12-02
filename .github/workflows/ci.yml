@@ -31,6 +31,7 @@ jobs:
       training: ${{ steps.effective.outputs.training }}
       inference: ${{ steps.effective.outputs.inference }}
       router: ${{ steps.effective.outputs.router }}
+      ingestion: ${{ steps.effective.outputs.ingestion }}
       shared: ${{ steps.effective.outputs.shared }}
 
     steps:
@@ -96,6 +97,16 @@ jobs:
               - 'rust/router/**'
               - 'docker/router/**'
 
+            ingestion:
+              - 'src/api/entities_api/**'
+              - 'src/__init__.py'
+              - 'src/api/__init__.py'
+              - 'docker/ingestion/**'
+              - 'ingestion_requirements.in'
+              - 'ingestion_reqs_hashed.txt'
+              - '.github/workflows/ci.yml'
+              - 'scripts/ci_component_filter.py'
+
             shared:
               - '.dockerignore'
               - 'projectdavid_common/**'
@@ -124,6 +135,7 @@ jobs:
           RAW_TRAINING: ${{ steps.filter.outputs.training }}
           RAW_INFERENCE: ${{ steps.filter.outputs.inference }}
           RAW_ROUTER: ${{ steps.filter.outputs.router }}
+          RAW_INGESTION: ${{ steps.filter.outputs.ingestion }}
           RAW_SHARED: ${{ steps.filter.outputs.shared }}
           ROOT_TOML_CHANGED: ${{ steps.filter.outputs.root_toml }}
           SANDBOX_TOML_CHANGED: ${{ steps.filter.outputs.sandbox_toml }}
@@ -208,6 +220,7 @@ jobs:
           hadolint docker/training/Dockerfile || true
           hadolint docker/inference/Dockerfile || true
           hadolint docker/router/Dockerfile || true
+          hadolint docker/ingestion/Dockerfile || true
 
   # ──────────────────────────────────────────────────────────────────────────
   #  ✅ Tests
@@ -289,6 +302,7 @@ jobs:
         needs.changes.outputs.training == 'true' ||
         needs.changes.outputs.inference == 'true' ||
         needs.changes.outputs.router == 'true' ||
+        needs.changes.outputs.ingestion == 'true' ||
         needs.changes.outputs.shared == 'true'
       )
 
@@ -362,6 +376,17 @@ jobs:
           cache-from: type=gha,scope=router
           cache-to: type=gha,mode=max,scope=router
 
+      - name: "🏗️ Build Ingestion Worker Image (No Push)"
+        if: needs.changes.outputs.ingestion == 'true' || needs.changes.outputs.shared == 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/ingestion/Dockerfile
+          push: false
+          platforms: linux/amd64
+          cache-from: type=gha,scope=ingestion
+          cache-to: type=gha,mode=max,scope=ingestion
+
   # ──────────────────────────────────────────────────────────────────────────
   #  🧪 Build & Publish Staging Images (DEV only, changed components only)
   # ──────────────────────────────────────────────────────────────────────────
@@ -380,6 +405,7 @@ jobs:
         needs.changes.outputs.training == 'true' ||
         needs.changes.outputs.inference == 'true' ||
         needs.changes.outputs.router == 'true' ||
+        needs.changes.outputs.ingestion == 'true' ||
         needs.changes.outputs.shared == 'true'
       )
 
@@ -471,6 +497,18 @@ jobs:
           cache-from: type=gha,scope=router
           cache-to: type=gha,mode=max,scope=router
 
+      - name: "🏗️ Build & Push Staging Ingestion Worker Image"
+        if: needs.changes.outputs.ingestion == 'true' || needs.changes.outputs.shared == 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/ingestion/Dockerfile
+          push: true
+          tags: thanosprime/projectdavid-core-ingestion-worker:dev-${{ steps.sha.outputs.SHORT_SHA }}
+          platforms: linux/amd64
+          cache-from: type=gha,scope=ingestion
+          cache-to: type=gha,mode=max,scope=ingestion
+
       - name: "📋 Output staging image tags"
         env:
           SHORT_SHA: ${{ steps.sha.outputs.SHORT_SHA }}
@@ -479,6 +517,7 @@ jobs:
           TRAINING_CHANGED: ${{ needs.changes.outputs.training }}
           INFERENCE_CHANGED: ${{ needs.changes.outputs.inference }}
           ROUTER_CHANGED: ${{ needs.changes.outputs.router }}
+          INGESTION_CHANGED: ${{ needs.changes.outputs.ingestion }}
           SHARED_CHANGED: ${{ needs.changes.outputs.shared }}
         run: |
           echo "## Staging images built from dev @ ${SHORT_SHA}" >> "$GITHUB_STEP_SUMMARY"
@@ -500,6 +539,9 @@ jobs:
           if changed "$ROUTER_CHANGED"; then
             echo "| router | \`dev-${SHORT_SHA}\` |" >> "$GITHUB_STEP_SUMMARY"
           fi
+          if changed "$INGESTION_CHANGED"; then
+            echo "| ingestion-worker | \`dev-${SHORT_SHA}\` |" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: "📦 Update staging repo docker-compose.yml"
         env:
@@ -510,10 +552,20 @@ jobs:
           TRAINING_CHANGED: ${{ needs.changes.outputs.training }}
           INFERENCE_CHANGED: ${{ needs.changes.outputs.inference }}
           ROUTER_CHANGED: ${{ needs.changes.outputs.router }}
+          INGESTION_CHANGED: ${{ needs.changes.outputs.ingestion }}
           SHARED_CHANGED: ${{ needs.changes.outputs.shared }}
         run: |
           git clone https://x-access-token:${STAGING_REPO_PAT}@github.com/project-david-ai/projectdavid-platform-staging.git /tmp/staging
           cd /tmp/staging
+
+          # A tag substitution cannot introduce a new Compose service.
+          # Publish the dev images, but leave the previous stack pinned until
+          # the staging provisioning change has been landed independently.
+          if ! grep -Eq '^[[:space:]]+ingestion-worker:[[:space:]]*$' docker-compose.yml ||
+             ! grep -Eq 'image:[[:space:]]+thanosprime/projectdavid-core-ingestion-worker:dev-[a-f0-9]{8}([[:space:]]|$)' docker-compose.yml; then
+            echo "::warning::Staging Compose needs native ingestion provisioning; leaving all existing image pins unchanged."
+            exit 0
+          fi
 
           git config user.email "ci@projectdavid.ai"
           git config user.name "Project David CI"
@@ -541,6 +593,10 @@ jobs:
 
           if changed "$ROUTER_CHANGED"; then
             sed -i -E "s|(thanosprime/projectdavid-core-router:)dev-[a-f0-9]{8}|\1dev-${SHORT_SHA}|g" docker-compose.yml
+          fi
+
+          if changed "$INGESTION_CHANGED"; then
+            sed -i -E "s|(thanosprime/projectdavid-core-ingestion-worker:)dev-[a-f0-9]{8}|\1dev-${SHORT_SHA}|g" docker-compose.yml
           fi
 
           git add docker-compose.yml
@@ -739,6 +795,19 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=sha-${{ steps.release.outputs.short_sha }}
 
+      - name: "🔧 Define Ingestion Worker Image Metadata"
+        if: steps.release.outputs.released == 'true'
+        id: meta_ingestion
+        uses: docker/metadata-action@v5
+        with:
+          images: thanosprime/projectdavid-core-ingestion-worker
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.release.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.version }}
+            type=semver,pattern={{major}},value=${{ steps.release.outputs.version }}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=sha-${{ steps.release.outputs.short_sha }}
+
       - name: "🏗️ Build & Push API Image"
         if: |
           steps.release.outputs.released == 'true' &&
@@ -821,6 +890,22 @@ jobs:
           cache-from: type=gha,scope=router
           cache-to: type=gha,mode=max,scope=router
 
+      - name: "🏗️ Build & Push Ingestion Worker Image"
+        if: |
+          steps.release.outputs.released == 'true' &&
+          (steps.release.outputs.recovery == 'true' || needs.changes.outputs.ingestion == 'true' ||
+           needs.changes.outputs.shared == 'true')
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/ingestion/Dockerfile
+          push: true
+          tags: ${{ steps.meta_ingestion.outputs.tags }}
+          labels: ${{ steps.meta_ingestion.outputs.labels }}
+          platforms: linux/amd64
+          cache-from: type=gha,scope=ingestion
+          cache-to: type=gha,mode=max,scope=ingestion
+
       - name: "🏷️ Re-tag unchanged production images"
         if: steps.release.outputs.released == 'true' && steps.release.outputs.recovery != 'true'
         env:
@@ -833,6 +918,7 @@ jobs:
           TRAINING_CHANGED: ${{ needs.changes.outputs.training }}
           INFERENCE_CHANGED: ${{ needs.changes.outputs.inference }}
           ROUTER_CHANGED: ${{ needs.changes.outputs.router }}
+          INGESTION_CHANGED: ${{ needs.changes.outputs.ingestion }}
           SHARED_CHANGED: ${{ needs.changes.outputs.shared }}
         run: |
           retag_if_unchanged() {
@@ -860,6 +946,7 @@ jobs:
           retag_if_unchanged "thanosprime/projectdavid-core-training-worker" "$TRAINING_CHANGED"
           retag_if_unchanged "thanosprime/projectdavid-core-inference-worker" "$INFERENCE_CHANGED"
           retag_if_unchanged "thanosprime/projectdavid-core-router" "$ROUTER_CHANGED"
+          retag_if_unchanged "thanosprime/projectdavid-core-ingestion-worker" "$INGESTION_CHANGED"
 
       - name: "📋 Output production image tags"
         if: steps.release.outputs.released == 'true'
@@ -884,6 +971,7 @@ jobs:
           echo "| training-worker | \`${VERSION}\` | \`${MINOR}\` | \`${MAJOR}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "| inference-worker | \`${VERSION}\` | \`${MINOR}\` | \`${MAJOR}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "| router | \`${VERSION}\` | \`${MINOR}\` | \`${MAJOR}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| ingestion-worker | \`${VERSION}\` | \`${MINOR}\` | \`${MAJOR}\` |" >> "$GITHUB_STEP_SUMMARY"
 
       - name: "📦 Update projectdavid-platform with production image tags"
         if: steps.release.outputs.released == 'true'
@@ -893,6 +981,16 @@ jobs:
         run: |
           git clone https://x-access-token:${PLATFORM_REPO_PAT}@github.com/project-david-ai/projectdavid-platform.git /tmp/platform
           cd /tmp/platform
+
+          # Do not advance platform pins without the matching base service in
+          # both the root and packaged Compose templates.
+          for FILE in docker-compose.yml projectdavid_platform/docker-compose.yml; do
+            if ! grep -Eq '^[[:space:]]+ingestion-worker:[[:space:]]*$' "$FILE" ||
+               ! grep -Eq 'image:[[:space:]]+thanosprime/projectdavid-core-ingestion-worker:[0-9]+\.[0-9]+(\.[0-9]+)?([[:space:]]|$)' "$FILE"; then
+              echo "::warning::Platform Compose needs native ingestion provisioning ($FILE); leaving existing platform pins unchanged."
+              exit 0
+            fi
+          done
 
           git config user.email "ci@projectdavid.ai"
           git config user.name "Project David CI"
@@ -907,7 +1005,9 @@ jobs:
           echo "Previous platform pinned minor: ${PREV_MINOR:-<none>}"
           echo "Current core release minor:     ${CURR_MINOR}"
 
-          if [ -n "${PREV_MINOR}" ] && [ "${PREV_MINOR}" = "${CURR_MINOR}" ]; then
+          if [ -n "${PREV_MINOR}" ] && [ "${PREV_MINOR}" = "${CURR_MINOR}" ] &&
+             grep -Fxq "    image: thanosprime/projectdavid-core-ingestion-worker:${CURR_MINOR}" docker-compose.yml &&
+             grep -Fxq "    image: thanosprime/projectdavid-core-ingestion-worker:${CURR_MINOR}" projectdavid_platform/docker-compose.yml; then
             echo "✅ Patch release within same minor series (${CURR_MINOR}.x)."
             echo "   Operators on :${CURR_MINOR} receive the new image on next pull/restart."
             echo "   No platform update required."
