@@ -6,10 +6,19 @@ from fastapi import Path as FastApiPath
 from fastapi import Query, status
 from projectdavid_common import UtilsInterface, ValidationInterface
 from projectdavid_common.schemas.vectors_schema import VectorStoreRead
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.api.entities_api.dependencies import get_api_key, get_db
 from src.api.entities_api.models.models import ApiKey as ApiKeyModel
+from src.api.entities_api.models.models import VectorStore, VectorStoreFile
+from src.api.entities_api.services.erasure_state import require_mutable_user
+from src.api.entities_api.services.ingestion.lifecycle import (
+    IngestionConflict,
+    Status,
+    StoreStatus,
+)
+from src.api.entities_api.services.ingestion.visibility import query_visible_store
 from src.api.entities_api.services.vector_runtime.base_vector_store import (
     StoreExistsError,
 )
@@ -42,6 +51,10 @@ def get_vector_runtime():
 def _storage_call(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
+    except HTTPException:
+        raise
+    except IngestionConflict as exc:
+        raise HTTPException(status_code=404, detail="Vector store not found.") from exc
     except StoreExistsError as exc:
         raise HTTPException(
             status_code=409, detail="Vector store already exists."
@@ -333,11 +346,40 @@ def update_file_status(
     auth_key: ApiKeyModel = Depends(get_api_key),
 ):
     service = VectorStoreDBService(db)
-    _require_store_access(vector_store_id, db, auth_key, service)
-    if not any(
-        f.id == file_id for f in service.list_vector_store_files(vector_store_id)
+    store = _require_store_access(vector_store_id, db, auth_key, service)
+    # Serialize the legacy status mutation with native ingestion admission and
+    # claims. Native association status belongs exclusively to the lifecycle.
+    require_mutable_user(db, store.user_id)
+    locked_store = db.execute(
+        select(VectorStore)
+        .where(
+            VectorStore.id == vector_store_id,
+            VectorStore.user_id == store.user_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if (
+        locked_store is None
+        or locked_store.deleted_at is not None
+        or locked_store.status == StoreStatus.deleted
     ):
+        raise HTTPException(status_code=404, detail="Vector store not found.")
+    row = db.execute(
+        select(VectorStoreFile)
+        .where(
+            VectorStoreFile.id == file_id,
+            VectorStoreFile.vector_store_id == vector_store_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if row is None or row.status == Status.deleted:
         raise HTTPException(status_code=404, detail="Vector store file not found.")
+    if row.source_file_id is not None:
+        raise HTTPException(
+            status_code=409, detail="Native ingestion status is platform-managed."
+        )
     return service.update_vector_store_file_status(
         file_id, file_status.status, file_status.error_message
     )
@@ -414,7 +456,11 @@ def search_vectors(
             status_code=422, detail="Query dimensions do not match store."
         )
     hits = _storage_call(
-        get_vector_runtime().query_store, store.collection_name, **data.model_dump()
+        query_visible_store,
+        get_vector_runtime(),
+        owner_id=store.user_id,
+        store_id=vector_store_id,
+        **data.model_dump(),
     )
     return [
         {
