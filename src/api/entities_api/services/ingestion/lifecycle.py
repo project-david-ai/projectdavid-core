@@ -107,52 +107,58 @@ class IngestionLifecycle:
     def admit(self, user_id, store_id, source_file_id, metadata=None):
         """Idempotent attachment of an uploaded file to a configured store."""
         with self.sessions.begin() as db:
-            require_mutable_user(db, user_id)
-            store = _locked(db, VectorStore, store_id)
-            source = _locked(db, File, source_file_id)
-            now = self.clock()
-            _eligible(store, source, user_id, now)
-            existing = db.execute(
-                select(VectorStoreFile)
-                .where(
-                    VectorStoreFile.vector_store_id == store_id,
-                    VectorStoreFile.source_file_id == source_file_id,
-                )
-                .with_for_update()
-            ).scalar_one_or_none()
-            if existing is not None:
-                if existing.status == Status.deleted:
-                    # Keep the durable locator, but never reuse an execution generation.
-                    existing.status = Status.queued
-                    existing.attempt_count = 0
-                    existing.ingestion_generation = None
-                    existing.lease_expires_at = None
-                    existing.next_attempt_at = now
-                    existing.indexed_chunk_count = None
-                    existing.processed_at = None
-                    existing.error_message = None
-                    existing.file_name = source.filename
-                    existing.meta_data = dict(metadata or {})
-                    store.file_count += 1
-                    store.updated_at = now
-                return existing.id
-            identifier = f"vsf_{uuid4().hex}"
-            db.add(
-                VectorStoreFile(
-                    id=identifier,
-                    vector_store_id=store_id,
-                    source_file_id=source_file_id,
-                    file_name=source.filename,
-                    file_path=source_file_id,
-                    status=Status.queued,
-                    attempt_count=0,
-                    next_attempt_at=now,
-                    meta_data=dict(metadata or {}),
-                )
+            return self.admit_in_session(
+                db, user_id, store_id, source_file_id, metadata
             )
-            store.file_count += 1
-            store.updated_at = now
-            return identifier
+
+    def admit_in_session(self, db, user_id, store_id, source_file_id, metadata=None):
+        """Admit under the caller's transaction; caller owns commit/rollback."""
+        require_mutable_user(db, user_id)
+        store = _locked(db, VectorStore, store_id)
+        source = _locked(db, File, source_file_id)
+        now = self.clock()
+        _eligible(store, source, user_id, now)
+        existing = db.execute(
+            select(VectorStoreFile)
+            .where(
+                VectorStoreFile.vector_store_id == store_id,
+                VectorStoreFile.source_file_id == source_file_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if existing is not None:
+            if existing.status == Status.deleted:
+                # Keep the durable locator, but never reuse an execution generation.
+                existing.status = Status.queued
+                existing.attempt_count = 0
+                existing.ingestion_generation = None
+                existing.lease_expires_at = None
+                existing.next_attempt_at = now
+                existing.indexed_chunk_count = None
+                existing.processed_at = None
+                existing.error_message = None
+                existing.file_name = source.filename
+                existing.meta_data = dict(metadata or {})
+                store.file_count += 1
+                store.updated_at = now
+            return existing.id
+        identifier = f"vsf_{uuid4().hex}"
+        db.add(
+            VectorStoreFile(
+                id=identifier,
+                vector_store_id=store_id,
+                source_file_id=source_file_id,
+                file_name=source.filename,
+                file_path=source_file_id,
+                status=Status.queued,
+                attempt_count=0,
+                next_attempt_at=now,
+                meta_data=dict(metadata or {}),
+            )
+        )
+        store.file_count += 1
+        store.updated_at = now
+        return identifier
 
     def due_candidates(self, *, after_id="", limit=100):
         """Discovery only. Every candidate must be revalidated under locks.

@@ -5,7 +5,6 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as FastApiPath
 from fastapi import Query, status
 from projectdavid_common import UtilsInterface, ValidationInterface
-from projectdavid_common.schemas.vectors_schema import VectorStoreRead
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -21,6 +20,16 @@ from src.api.entities_api.services.ingestion.lifecycle import (
     IngestionConflict,
     Status,
     StoreStatus,
+)
+from src.api.entities_api.services.ingestion.native_api import (
+    AttachmentRead,
+    NativeAttachmentCreate,
+    RawAttachmentCreate,
+    StoreCreate,
+    StoreRead,
+    admit_attachment,
+    read_attachments,
+    validate_embedding_model,
 )
 from src.api.entities_api.services.ingestion.store_deletion import (
     begin_store_deletion,
@@ -105,7 +114,7 @@ def _lock_store_for_write(db, store, store_id):
 
 @router.post(
     "/vector-stores",
-    response_model=ValidationInterface.VectorStoreRead,
+    response_model=StoreRead,
     status_code=status.HTTP_201_CREATED,
     summary="Create Vector Store",
     description=(
@@ -116,7 +125,7 @@ def _lock_store_for_write(db, store, store_id):
     ),
 )
 def create_vector_store(
-    data: ValidationInterface.VectorStoreCreateWithSharedId,
+    data: StoreCreate,
     owner_id: str | None = Query(
         default=None,
         description="Target user-id (admin-only). If omitted, the store is created for the caller.",
@@ -140,6 +149,13 @@ def create_vector_store(
     )
     require_mutable_user(db, owner_id)
     _storage_call(validate_store_config, data.config)
+    embedding_model = getattr(data, "embedding_model", None)
+    _storage_call(
+        validate_embedding_model,
+        embedding_model,
+        data.vector_size,
+        data.distance_metric,
+    )
     service = VectorStoreDBService(db)
     if service.get_vector_store_by_id(data.shared_id) is not None:
         raise HTTPException(status_code=409, detail="Vector store already exists.")
@@ -161,6 +177,7 @@ def create_vector_store(
             distance_metric=data.distance_metric,
             config=data.config,
             collection_name=collection_name,
+            embedding_model=embedding_model,
         )
     except Exception as exc:
         # Only a definite uniqueness conflict proves that our new physical
@@ -184,7 +201,7 @@ def create_vector_store(
 
 @router.get(
     "/vector-stores",
-    response_model=List[ValidationInterface.VectorStoreRead],
+    response_model=List[StoreRead],
     summary="List current user's Vector Stores",
 )
 def list_my_vector_stores(
@@ -197,7 +214,7 @@ def list_my_vector_stores(
 
 @router.get(
     "/vector-stores/admin/by-user",
-    response_model=List[VectorStoreRead],
+    response_model=List[StoreRead],
     summary="(Admin) List vector-stores for a given user",
 )
 def list_vector_stores_by_user(
@@ -213,7 +230,7 @@ def list_vector_stores_by_user(
 
 @router.get(
     "/vector-stores/lookup/collection",
-    response_model=ValidationInterface.VectorStoreRead,
+    response_model=StoreRead,
     summary="Get Vector Store by Collection Name",
     description="Retrieves vector-store metadata using its unique collection name.",
 )
@@ -235,7 +252,7 @@ def get_vector_store_by_collection(
 
 @router.get(
     "/vector-stores/{vector_store_id}",
-    response_model=ValidationInterface.VectorStoreRead,
+    response_model=StoreRead,
 )
 def get_vector_store(
     vector_store_id: str = FastApiPath(...),
@@ -332,18 +349,37 @@ def delete_vector_store(
 
 @router.post(
     "/vector-stores/{vector_store_id}/files",
-    response_model=ValidationInterface.VectorStoreFileRead,
+    response_model=AttachmentRead,
     status_code=status.HTTP_201_CREATED,
 )
 def add_file(
-    file_data: ValidationInterface.VectorStoreFileCreate,
+    file_data: NativeAttachmentCreate | RawAttachmentCreate,
     vector_store_id: str = FastApiPath(...),
     db: Session = Depends(get_db),
     auth_key: ApiKeyModel = Depends(get_api_key),
 ):
     service = VectorStoreDBService(db)
     store = _require_store_access(vector_store_id, db, auth_key, service)
-    _lock_store_for_write(db, store, vector_store_id)
+    if isinstance(file_data, NativeAttachmentCreate):
+        try:
+            result = _storage_call(
+                admit_attachment,
+                db,
+                store.user_id,
+                vector_store_id,
+                file_data.source_file_id,
+                collection_name=store.collection_name,
+            )
+            db.commit()
+            return result
+        except Exception:
+            db.rollback()
+            raise
+    locked = _lock_store_for_write(db, store, vector_store_id)
+    if getattr(locked, "embedding_model", None) is not None:
+        raise HTTPException(
+            status_code=409, detail="Native stores require uploaded source attachments."
+        )
     return service.create_vector_store_file(
         vector_store_id=vector_store_id,
         file_id=file_data.file_id,
@@ -356,7 +392,7 @@ def add_file(
 
 @router.get(
     "/vector-stores/{vector_store_id}/files",
-    response_model=List[ValidationInterface.VectorStoreFileRead],
+    response_model=List[AttachmentRead],
 )
 def list_files(
     vector_store_id: str = FastApiPath(...),
@@ -364,8 +400,36 @@ def list_files(
     auth_key: ApiKeyModel = Depends(get_api_key),
 ):
     service = VectorStoreDBService(db)
-    _require_store_access(vector_store_id, db, auth_key, service)
-    return service.list_vector_store_files(vector_store_id)
+    store = _require_store_access(vector_store_id, db, auth_key, service)
+    return _storage_call(
+        read_attachments,
+        db,
+        store.user_id,
+        vector_store_id,
+        collection_name=store.collection_name,
+    )
+
+
+@router.get(
+    "/vector-stores/{vector_store_id}/files/{file_id}", response_model=AttachmentRead
+)
+def get_file(
+    vector_store_id: str,
+    file_id: str,
+    db: Session = Depends(get_db),
+    auth_key: ApiKeyModel = Depends(get_api_key),
+):
+    store = _require_store_access(
+        vector_store_id, db, auth_key, VectorStoreDBService(db)
+    )
+    return _storage_call(
+        read_attachments,
+        db,
+        store.user_id,
+        vector_store_id,
+        association_id=file_id,
+        collection_name=store.collection_name,
+    )
 
 
 @router.delete(
@@ -483,6 +547,10 @@ def upsert_vectors(
     service = VectorStoreDBService(db)
     store = _require_store_access(vector_store_id, db, auth_key, service)
     store = _lock_store_for_write(db, store, vector_store_id)
+    if getattr(store, "embedding_model", None) is not None:
+        raise HTTPException(
+            status_code=409, detail="Native stores do not accept raw vector writes."
+        )
     if any(len(v) != store.vector_size for v in data.vectors):
         raise HTTPException(
             status_code=422, detail="Vector dimensions do not match store."
