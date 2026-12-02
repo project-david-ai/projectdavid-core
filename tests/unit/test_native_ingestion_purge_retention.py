@@ -2,6 +2,7 @@
 
 import importlib.util
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock
@@ -12,16 +13,26 @@ from sqlalchemy import text
 from sqlalchemy.engine import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from src.api.entities_api.models.models import (
+    AccountErasure,
+    File,
+    FileStorage,
+    User,
+    VectorStore,
+    VectorStoreFile,
+)
+from src.api.entities_api.services.ingestion.lifecycle import Status, StoreStatus
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def load_cli(monkeypatch, name):
-    # The CLI uses the short package path; isolate its bootstrap from the
-    # application database. The tests supply a genuine local SQLite session.
-    stub = ModuleType("entities_api.db.database")
-    stub.SessionLocal = Mock()
-    stub.wait_for_databases = Mock()
-    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    # The unchanged vector-store daemon still uses the short bootstrap path.
+    if name == "purge_soft_deleted_vector_stores":
+        stub = ModuleType("entities_api.db.database")
+        stub.SessionLocal = Mock()
+        stub.wait_for_databases = Mock()
+        monkeypatch.setitem(sys.modules, stub.__name__, stub)
     spec = importlib.util.spec_from_file_location(
         name, ROOT / "src/api/entities_api/daemons" / f"{name}.py"
     )
@@ -34,20 +45,62 @@ def load_cli(monkeypatch, name):
 @pytest.fixture
 def sessions():
     engine = create_engine("sqlite://")
-    with engine.begin() as db:
-        for sql in (
-            "CREATE TABLE files (id TEXT PRIMARY KEY, filename TEXT, expires_at DATETIME, purpose TEXT, deleted_at INTEGER)",
-            "CREATE TABLE file_storage (file_id TEXT, storage_path TEXT)",
-            "CREATE TABLE vector_stores (id TEXT PRIMARY KEY, name TEXT, collection_name TEXT, deleted_at INTEGER)",
-            "CREATE TABLE vector_store_files (id TEXT PRIMARY KEY, vector_store_id TEXT)",
-            "INSERT INTO files VALUES ('f', 'file.txt', '2000-01-01', 'assistants', 1)",
-            "INSERT INTO file_storage VALUES ('f', 'first.txt'), ('f', 'second.txt')",
-            "INSERT INTO vector_stores VALUES ('s', 'store', 'collection', 1)",
-            "INSERT INTO vector_store_files VALUES ('a', 's')",
-        ):
-            db.execute(text(sql))
     try:
-        yield sessionmaker(bind=engine)
+        for model in (
+            User,
+            File,
+            FileStorage,
+            VectorStore,
+            VectorStoreFile,
+            AccountErasure,
+        ):
+            model.__table__.create(engine)
+        sessions = sessionmaker(bind=engine)
+        with sessions.begin() as db:
+            db.add(User(id="owner"))
+            db.flush()
+            db.add(
+                File(
+                    id="f",
+                    user_id="owner",
+                    filename="file.txt",
+                    bytes=4,
+                    expires_at=datetime(2000, 1, 1),
+                    purpose="assistants",
+                    deleted_at=1,
+                )
+            )
+            db.add(
+                VectorStore(
+                    id="s",
+                    user_id="owner",
+                    name="store",
+                    collection_name="collection",
+                    vector_size=384,
+                    distance_metric="COSINE",
+                    deleted_at=1,
+                    status=StoreStatus.deleted,
+                    file_count=1,
+                )
+            )
+            db.flush()
+            db.add_all(
+                [
+                    FileStorage(file_id="f", storage_path="first.txt"),
+                    FileStorage(file_id="f", storage_path="second.txt"),
+                    VectorStoreFile(
+                        id="a",
+                        vector_store_id="s",
+                        source_file_id="f",
+                        file_name="file.txt",
+                        file_path="f",
+                        status=Status.completed,
+                        ingestion_generation="gen",
+                        indexed_chunk_count=1,
+                    ),
+                ]
+            )
+        yield sessions
     finally:
         engine.dispose()
 
@@ -88,11 +141,17 @@ def test_file_replica_failure_retains_all_locators(file_purger, sessions, tmp_pa
         assert counts(db, "files", "file_storage") == (1, 2)
         assert not first.exists()
         assert second.exists()
+        assert db.get(VectorStoreFile, "a").status == Status.completed
         second.rmdir()
         second.write_text("second")
         assert purge(db) == (1, 1)
         assert counts(db, "files", "file_storage") == (0, 0)
         assert not second.exists()
+        row = db.get(VectorStoreFile, "a")
+        assert row.status == Status.deleted
+        assert row.source_file_id == "f"
+        assert row.ingestion_generation == "gen"
+        assert db.get(VectorStore, "s").file_count == 0
 
 
 def test_file_dry_run(file_purger, sessions, monkeypatch, tmp_path):

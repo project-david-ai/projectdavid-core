@@ -1,4 +1,4 @@
-# src/api/entities_api/cli/purge_expired_files.py
+# src/api/entities_api/daemons/purge_expired_files.py
 #!/usr/bin/env python3
 """
 purge_expired_files.py
@@ -49,7 +49,8 @@ load_dotenv()
 # ── Reuse the centralised engine / session factory ─────────────────────────
 # database.py already handles the running_in_docker() URL resolution so
 # 'db' vs 'localhost:3307' is sorted for us automatically.
-from entities_api.db.database import SessionLocal, wait_for_databases
+from src.api.entities_api.db.database import SessionLocal, wait_for_databases
+from src.api.entities_api.services.ingestion.source_deletion import delete_source
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 
@@ -109,108 +110,66 @@ def delete_physical_file(path: Path) -> bool:
 
 
 def purge_expired(session) -> tuple[int, int]:
-    """
-    Find all File rows whose expires_at has passed, delete the physical files,
-    then remove the DB rows. Excludes training datasets and models.
-    """
+    """Recheck expiry and training protection under the tenant lock."""
     now = datetime.utcnow()
-
-    rows = session.execute(
+    candidates = session.execute(
         text(
             """
-            SELECT f.id             AS file_id,
-                   f.filename       AS filename,
-                   f.expires_at     AS expires_at,
-                   f.purpose        AS purpose,
-                   fs.storage_path  AS storage_path
-            FROM   files f
-            JOIN   file_storage fs ON fs.file_id = f.id
-            WHERE  f.expires_at IS NOT NULL
-              AND  f.expires_at < :now
-            ORDER BY f.id, fs.storage_path
-            """
+        SELECT DISTINCT f.id, f.user_id FROM files f
+        JOIN file_storage fs ON fs.file_id = f.id
+        WHERE f.expires_at IS NOT NULL AND f.expires_at < :now
+        ORDER BY f.id
+    """
         ),
         {"now": now},
-    ).fetchall()
+    ).all()
+    session.rollback()  # Discard discovery snapshot before each locking transaction.
 
-    if not rows:
-        log.info("No expired files found.")
-        return 0, 0
-
-    log.info("Found %d expired file(s) to process.", len(rows))
-
-    attempted = 0
-    deleted = 0
-
-    # Keep every locator until every replica has been removed.
-    by_file = {}
-    for row in rows:
-        by_file.setdefault(row.file_id, []).append(row)
-
-    for file_id, replicas in by_file.items():
-        row = replicas[0]
-        filename = row.filename
-        expires_at = row.expires_at
-        purpose = row.purpose
-
-        # ─── PROTECTION GUARD ──────────────────────────────────────────
-        # Skip files explicitly marked for training or located in the models dir
-        if purpose == "training" or any(
-            "models/" in (replica.storage_path or "") for replica in replicas
-        ):
-            log.info(
-                "Skipping protected file | id=%s | purpose=%s | path=%s",
-                file_id,
-                purpose,
-                [replica.storage_path for replica in replicas],
-            )
-            continue
-        # ───────────────────────────────────────────────────────────────
-
-        log.info(
-            "Processing | id=%s | name=%s | expired=%s",
-            file_id,
-            filename,
-            expires_at,
+    def eligible(source, replicas):
+        return (
+            source.expires_at is not None
+            and source.expires_at < now
+            and source.purpose != "training"
+            and not any("models/" in (r.storage_path or "") for r in replicas)
         )
-        attempted += 1
 
-        # 1. Physical deletion first (safe even if DB step fails)
+    def remove(paths):
+        resolved = [samba_path(path) for path in paths]
+        return all(delete_physical_file(path) for path in resolved)
+
+    attempted = deleted = 0
+    for file_id, owner_id in candidates:
         try:
-            paths = [samba_path(replica.storage_path) for replica in replicas]
-            phys_ok = all(delete_physical_file(path) for path in paths)
-        except (TypeError, ValueError, OSError, RuntimeError) as exc:
-            log.error("Invalid storage locator | file_id=%s | %s", file_id, exc)
-            phys_ok = False
-        if not phys_ok:
-            log.warning(
-                "Physical cleanup incomplete; retaining DB locators | file_id=%s",
+            result = delete_source(
+                session,
+                owner_id,
                 file_id,
+                eligible=eligible,
+                remove_replicas=remove,
+                dry_run=DRY_RUN,
             )
-            session.rollback()
-            continue
-
-        # 2. DB deletion
-        if not DRY_RUN:
-            try:
-                session.execute(
-                    text("DELETE FROM file_storage WHERE file_id = :fid"),
-                    {"fid": file_id},
-                )
-                session.execute(
-                    text("DELETE FROM files WHERE id = :fid"),
-                    {"fid": file_id},
-                )
-                session.commit()
-                log.info("DB records removed | file_id=%s", file_id)
+            if result:
+                if DRY_RUN:
+                    session.rollback()
+                    log.info("[DRY_RUN] Would remove source | file_id=%s", file_id)
+                else:
+                    session.commit()
+                    log.info(
+                        "Source removed; managed locators retained | file_id=%s",
+                        file_id,
+                    )
+                attempted += 1
                 deleted += 1
-            except Exception as exc:
+            else:
                 session.rollback()
-                log.error("DB deletion failed | file_id=%s | %s", file_id, exc)
-        else:
-            log.info("[DRY_RUN] Would remove DB records for file_id=%s", file_id)
-            deleted += 1
-
+        except Exception as exc:
+            attempted += 1
+            session.rollback()
+            log.warning(
+                "Source purge incomplete; retaining recovery locators | file_id=%s | %s",
+                file_id,
+                type(exc).__name__,
+            )
     return attempted, deleted
 
 

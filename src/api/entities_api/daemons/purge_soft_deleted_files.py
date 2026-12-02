@@ -1,4 +1,4 @@
-# src/api/entities_api/cli/purge_soft_deleted_files.py
+# src/api/entities_api/daemons/purge_soft_deleted_files.py
 #!/usr/bin/env python3
 """
 purge_soft_deleted_files.py
@@ -35,7 +35,6 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -43,7 +42,8 @@ from sqlalchemy import text
 
 load_dotenv()
 
-from entities_api.db.database import SessionLocal, wait_for_databases
+from src.api.entities_api.db.database import SessionLocal, wait_for_databases
+from src.api.entities_api.services.ingestion.source_deletion import delete_source
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 
@@ -97,101 +97,61 @@ def delete_physical_file(path: Path) -> bool:
 
 
 def purge_soft_deleted(session) -> tuple[int, int]:
-    """
-    Find all File rows that have been soft-deleted and whose grace period has
-    elapsed.  Destroy the physical bytes then hard-delete the DB records.
-
-    deleted_at is stored as a Unix integer timestamp (mirrors Assistant.deleted_at
-    and the new File.deleted_at column).
-
-    Returns (files_attempted, files_deleted).
-    """
-    grace_cutoff = int(time.time() - GRACE_HOURS * 3600)
-
-    rows = session.execute(
+    """Recheck the grace period under the tenant lock before removing bytes."""
+    cutoff = int(time.time() - GRACE_HOURS * 3600)
+    candidates = session.execute(
         text(
             """
-            SELECT f.id             AS file_id,
-                   f.filename       AS filename,
-                   f.deleted_at     AS deleted_at,
-                   fs.storage_path  AS storage_path
-            FROM   files f
-            JOIN   file_storage fs ON fs.file_id = f.id
-            WHERE  f.deleted_at IS NOT NULL
-              AND  f.deleted_at < :cutoff
-            ORDER BY f.id, fs.storage_path
-            """
+        SELECT DISTINCT f.id, f.user_id FROM files f
+        JOIN file_storage fs ON fs.file_id = f.id
+        WHERE f.deleted_at IS NOT NULL AND f.deleted_at < :cutoff
+        ORDER BY f.id
+    """
         ),
-        {"cutoff": grace_cutoff},
-    ).fetchall()
+        {"cutoff": cutoff},
+    ).all()
+    session.rollback()
 
-    if not rows:
-        log.info("No soft-deleted files past grace period.")
-        return 0, 0
+    def eligible(source, replicas):
+        return source.deleted_at is not None and source.deleted_at < cutoff
 
-    log.info(
-        "Found %d soft-deleted file(s) past the %dh grace period.",
-        len(rows),
-        GRACE_HOURS,
-    )
+    def remove(paths):
+        resolved = [samba_path(path) for path in paths]
+        return all(delete_physical_file(path) for path in resolved)
 
-    attempted = 0
-    deleted = 0
-
-    # Keep every locator until every replica has been removed.
-    by_file = {}
-    for row in rows:
-        by_file.setdefault(row.file_id, []).append(row)
-
-    for file_id, replicas in by_file.items():
-        row = replicas[0]
-        filename = row.filename
-        deleted_at = datetime.utcfromtimestamp(row.deleted_at)
-
-        log.info(
-            "Purging | id=%s | name=%s | deleted_at=%s",
-            file_id,
-            filename,
-            deleted_at,
-        )
-        attempted += 1
-
-        # 1. Physical bytes first — safe even if DB step later fails
+    attempted = deleted = 0
+    for file_id, owner_id in candidates:
         try:
-            paths = [samba_path(replica.storage_path) for replica in replicas]
-            phys_ok = all(delete_physical_file(path) for path in paths)
-        except (TypeError, ValueError, OSError, RuntimeError) as exc:
-            log.error("Invalid storage locator | file_id=%s | %s", file_id, exc)
-            phys_ok = False
-        if not phys_ok:
-            log.warning(
-                "Physical cleanup incomplete; retaining DB locators | file_id=%s",
+            result = delete_source(
+                session,
+                owner_id,
                 file_id,
+                eligible=eligible,
+                remove_replicas=remove,
+                dry_run=DRY_RUN,
             )
-            session.rollback()
-            continue
-
-        # 2. DB hard-delete (FileStorage CASCADE-deletes with File)
-        if not DRY_RUN:
-            try:
-                session.execute(
-                    text("DELETE FROM file_storage WHERE file_id = :fid"),
-                    {"fid": file_id},
-                )
-                session.execute(
-                    text("DELETE FROM files WHERE id = :fid"),
-                    {"fid": file_id},
-                )
-                session.commit()
-                log.info("DB records removed | file_id=%s", file_id)
+            if result:
+                if DRY_RUN:
+                    session.rollback()
+                    log.info("[DRY_RUN] Would remove source | file_id=%s", file_id)
+                else:
+                    session.commit()
+                    log.info(
+                        "Source removed; managed locators retained | file_id=%s",
+                        file_id,
+                    )
+                attempted += 1
                 deleted += 1
-            except Exception as exc:
+            else:
                 session.rollback()
-                log.error("DB deletion failed | file_id=%s | %s", file_id, exc)
-        else:
-            log.info("[DRY_RUN] Would remove DB records for file_id=%s", file_id)
-            deleted += 1
-
+        except Exception as exc:
+            attempted += 1
+            session.rollback()
+            log.warning(
+                "Source purge incomplete; retaining recovery locators | file_id=%s | %s",
+                file_id,
+                type(exc).__name__,
+            )
     return attempted, deleted
 
 

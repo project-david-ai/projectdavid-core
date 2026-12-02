@@ -17,6 +17,9 @@ from src.api.entities_api.services.ingestion.lifecycle import (
     _now,
 )
 from src.api.entities_api.services.ingestion.payload_contract import MANAGED_MARKER
+from src.api.entities_api.services.ingestion.source_deletion import (
+    mark_association_deleted,
+)
 
 
 def missing_source_filter(association_id, source_id):
@@ -105,15 +108,7 @@ class SourceReconciler:
             if resources is None:
                 return False
             store, row = resources
-            if row.status != Status.deleted:
-                store.file_count = max(store.file_count - 1, 0)
-                store.updated_at = self.clock()
-            row.status = Status.deleted
-            row.lease_expires_at = None
-            row.next_attempt_at = None
-            row.indexed_chunk_count = None
-            row.error_message = None
-            # Keep the association, source ID and generation for reconciliation.
+            mark_association_deleted(store, row, self.clock())
             return True
 
     def reclaim(self, owner_id, association_id):
