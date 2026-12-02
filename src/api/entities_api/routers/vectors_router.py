@@ -13,6 +13,10 @@ from src.api.entities_api.dependencies import get_api_key, get_db
 from src.api.entities_api.models.models import ApiKey as ApiKeyModel
 from src.api.entities_api.models.models import VectorStore, VectorStoreFile
 from src.api.entities_api.services.erasure_state import require_mutable_user
+from src.api.entities_api.services.ingestion.association_reconciliation import (
+    detach_association,
+    lock_active_store,
+)
 from src.api.entities_api.services.ingestion.lifecycle import (
     IngestionConflict,
     Status,
@@ -321,8 +325,13 @@ def delete_file(
 ):
     service = VectorStoreDBService(db)
     store = _require_store_access(vector_store_id, db, auth_key, service)
+    # The path endpoint addresses unmanaged vectors only. A managed document
+    # must be detached by its association ID, never by a payload path.
+    locked_store = _storage_call(lock_active_store, db, store.user_id, vector_store_id)
     _storage_call(
-        get_vector_runtime().delete_file_from_store, store.collection_name, file_path
+        get_vector_runtime().delete_file_from_store,
+        locked_store.collection_name,
+        file_path,
     )
     try:
         service.delete_vector_store_file_by_path(vector_store_id, file_path)
@@ -332,6 +341,28 @@ def delete_file(
         raise HTTPException(
             status_code=500, detail="File metadata deletion failed."
         ) from exc
+
+
+@router.delete(
+    "/vector-stores/{vector_store_id}/files/{file_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def detach_native_file(
+    vector_store_id: str,
+    file_id: str,
+    db: Session = Depends(get_db),
+    auth_key: ApiKeyModel = Depends(get_api_key),
+):
+    """Hide a managed attachment; retain its source and cleanup locator."""
+    store = _require_store_access(
+        vector_store_id, db, auth_key, VectorStoreDBService(db)
+    )
+    detached = _storage_call(
+        detach_association, db, store.user_id, vector_store_id, file_id
+    )
+    if not detached:
+        raise HTTPException(status_code=404, detail="Vector store file not found.")
+    db.commit()
 
 
 @router.patch(

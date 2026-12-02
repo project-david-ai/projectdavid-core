@@ -253,6 +253,7 @@ class VectorStoreDBService:
             .filter(
                 VectorStoreFile.vector_store_id == vector_store_id,
                 VectorStoreFile.file_path == file_path,
+                VectorStoreFile.source_file_id.is_(None),
             )
             .first()
         )

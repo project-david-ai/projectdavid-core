@@ -121,6 +121,20 @@ class IngestionLifecycle:
                 .with_for_update()
             ).scalar_one_or_none()
             if existing is not None:
+                if existing.status == Status.deleted:
+                    # Keep the durable locator, but never reuse an execution generation.
+                    existing.status = Status.queued
+                    existing.attempt_count = 0
+                    existing.ingestion_generation = None
+                    existing.lease_expires_at = None
+                    existing.next_attempt_at = now
+                    existing.indexed_chunk_count = None
+                    existing.processed_at = None
+                    existing.error_message = None
+                    existing.file_name = source.filename
+                    existing.meta_data = dict(metadata or {})
+                    store.file_count += 1
+                    store.updated_at = now
                 return existing.id
             identifier = f"vsf_{uuid4().hex}"
             db.add(

@@ -13,6 +13,7 @@ from qdrant_client.http import models as qdrant  # unified import
 from qdrant_client.models import Filter
 
 from src.api.entities_api.services.ingestion.payload_contract import (
+    MANAGED_MARKER,
     validate_raw_metadata,
 )
 
@@ -263,13 +264,16 @@ class VectorStoreManager(BaseVectorStore):
             cond = qdrant.FieldCondition(
                 key="file_path", match=qdrant.MatchValue(value=file_path)
             )
-            self.client.delete(
+            predicate = qdrant.Filter.model_validate(
+                {"must": [cond, {"is_empty": {"key": MANAGED_MARKER}}]}
+            )
+            result = self.client.delete(
                 collection_name=store_name,
-                points_selector=qdrant.FilterSelector(
-                    filter=qdrant.Filter(must=[cond])
-                ),
+                points_selector=qdrant.FilterSelector(filter=predicate),
                 wait=True,
             )
+            if result.status != qdrant.UpdateStatus.COMPLETED:
+                raise VectorStoreError("Raw vector deletion was not confirmed")
             return {
                 "deleted_file": file_path,
                 "store_name": store_name,
