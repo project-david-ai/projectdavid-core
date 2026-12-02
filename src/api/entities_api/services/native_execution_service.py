@@ -19,9 +19,10 @@ from src.api.entities_api.cache.scratchpad_cache import ScratchpadCache
 from src.api.entities_api.cache.web_cache import WebSessionCache
 from src.api.entities_api.db.database import SessionLocal
 from src.api.entities_api.dependencies import get_redis_sync
-from src.api.entities_api.models.models import Run
+from src.api.entities_api.models.models import Run, VectorStore
 from src.api.entities_api.services.actions_service import ActionService
 from src.api.entities_api.services.assistants_service import AssistantService
+from src.api.entities_api.services.erasure_state import require_mutable_user
 from src.api.entities_api.services.execution_ledger_service import (
     ExecutionLedgerService,
 )
@@ -31,7 +32,6 @@ from src.api.entities_api.services.request_activity import run_tracked_sync
 from src.api.entities_api.services.runs_service import RunService
 from src.api.entities_api.services.scratchpad_service import ScratchpadService
 from src.api.entities_api.services.threads_service import ThreadService
-from src.api.entities_api.services.vectors_service import VectorStoreDBService
 from src.api.entities_api.services.web_reader import UniversalWebReader
 
 LOG = LoggingUtility()
@@ -264,24 +264,29 @@ class NativeExecutionService:
     # Vector Store
     # ------------------------------------------------------------------
 
-    async def get_vector_store(self, vector_store_id: str) -> Any:
-        """
-        Fetch a vector store by ID for internal use.
-
-        Returns None if the store does not exist OR has been soft-deleted.
-        """
+    async def get_vector_store(self, vector_store_id: str, *, owner_id: str) -> Any:
+        """Fetch active store metadata only for the authenticated run owner."""
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            return None
 
         def _fetch():
             with SessionLocal() as db:
-                svc = VectorStoreDBService(db)
-                store = svc.get_vector_store_by_id(vector_store_id)
-                if store and store.status == StatusEnum.deleted:
-                    LOG.warning(
-                        "NativeExec ▸ get_vector_store: store '%s' is soft-deleted, returning None.",
-                        vector_store_id,
+                require_mutable_user(db, owner_id)
+                store = db.execute(
+                    select(VectorStore)
+                    .where(
+                        VectorStore.id == vector_store_id,
+                        VectorStore.user_id == owner_id,
+                        VectorStore.deleted_at.is_(None),
+                        VectorStore.status == StatusEnum.active,
                     )
-                    return None
-                return store
+                    .with_for_update()
+                ).scalar_one_or_none()
+                return (
+                    ValidationInterface.VectorStoreRead.model_validate(store)
+                    if store is not None
+                    else None
+                )
 
         return await run_tracked_sync(_fetch)
 
