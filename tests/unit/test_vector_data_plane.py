@@ -4,6 +4,7 @@ import ast
 import importlib.util
 import sys
 import types
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,7 +15,26 @@ from fastapi.testclient import TestClient
 from projectdavid_common import ValidationInterface as V
 from pydantic import ValidationError
 from qdrant_client import QdrantClient
+from sqlalchemy.engine import Engine, create_engine
+from sqlalchemy.orm import sessionmaker
 
+from src.api.entities_api.models.models import (
+    AccountErasure,
+    File,
+    User,
+    VectorStore,
+    VectorStoreFile,
+)
+from src.api.entities_api.services.erasure_state import subject_hash
+from src.api.entities_api.services.ingestion.store_deletion import purge_started
+from src.api.entities_api.services.ingestion.text_search import (
+    TextSearch,
+    query_text_store,
+)
+from src.api.entities_api.services.ingestion.visibility import (
+    query_visible_store,
+    visibility_filter,
+)
 from src.api.entities_api.services.vector_runtime.schemas import (
     VectorSearch,
     VectorUpsert,
@@ -42,39 +62,80 @@ r = load_router()
 
 
 @pytest.fixture
-def boundary(monkeypatch):
-    events = []
-    service = Mock()
-    store = SimpleNamespace(
-        id="store",
-        collection_name="collection",
-        user_id="owner",
-        vector_size=2,
-        status=V.StatusEnum.active,
+def boundary(monkeypatch, tmp_path):
+    # Real SQL tenant and store fences; only the external storage and legacy
+    # metadata adapter are mocked. File-backed SQLite also supports TestClient's
+    # separate thread and the independent search transaction.
+    engine = create_engine(
+        f"sqlite:///{(tmp_path / 'boundary.db').as_posix()}",
+        connect_args={"check_same_thread": False},
     )
-    service.get_vector_store_by_id.return_value = store
-    runtime = Mock()
-    runtime.create_store.side_effect = lambda **kw: events.append("physical")
-    service.create_vector_store.side_effect = (
-        lambda **kw: events.append("metadata") or store
-    )
-    runtime.add_to_store.return_value = {"points_inserted": 1, "point_ids": ["point"]}
-    monkeypatch.setattr(r, "VectorStoreDBService", lambda db: service)
-    monkeypatch.setattr(r, "get_vector_runtime", lambda: runtime)
-    monkeypatch.setattr(r, "_is_admin", lambda *a: False)
-    return SimpleNamespace(
-        service=service,
-        runtime=runtime,
-        store=store,
-        db=Mock(),
-        auth=SimpleNamespace(user_id="owner"),
-        events=events,
-    )
+    assert isinstance(engine, Engine)
+    try:
+        for model in (User, AccountErasure, File, VectorStore, VectorStoreFile):
+            model.__table__.create(engine)
+        sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        with sessions() as db:
+            db.add(User(id="owner"))
+            db.flush()
+            store = VectorStore(
+                id="store",
+                name="test",
+                collection_name="collection",
+                user_id="owner",
+                vector_size=2,
+                distance_metric="COSINE",
+                status=r.StoreStatus.active,
+                embedding_model=None,
+                file_count=0,
+                config={},
+            )
+            db.add(store)
+            db.commit()
+            events = []
+            service = Mock()
+            service.get_vector_store_by_id.side_effect = lambda sid: db.get(
+                VectorStore, sid
+            )
+            runtime = Mock()
+            runtime.create_store.side_effect = lambda **kw: events.append("physical")
+            runtime.delete_store.return_value = {"status": "deleted"}
+            service.create_vector_store.side_effect = (
+                lambda **kw: events.append("metadata") or store
+            )
+            runtime.add_to_store.return_value = {
+                "points_inserted": 1,
+                "point_ids": ["point"],
+            }
+            monkeypatch.setattr(r, "VectorStoreDBService", lambda db: service)
+            monkeypatch.setattr(r, "get_vector_runtime", lambda: runtime)
+            monkeypatch.setattr(r, "_is_admin", lambda *a: False)
+            monkeypatch.setattr(
+                r,
+                "query_visible_store",
+                partial(query_visible_store, session_factory=sessions),
+            )
+            monkeypatch.setattr(
+                r,
+                "query_text_store",
+                partial(query_text_store, session_factory=sessions),
+            )
+            yield SimpleNamespace(
+                service=service,
+                runtime=runtime,
+                store=store,
+                db=db,
+                auth=SimpleNamespace(user_id="owner"),
+                events=events,
+                sessions=sessions,
+            )
+    finally:
+        engine.dispose()
 
 
 def create(b):
-    data = V.VectorStoreCreateWithSharedId(
-        shared_id="store", name="test", vector_size=2, distance_metric="COSINE"
+    data = r.StoreCreate(
+        shared_id="new-store", name="test", vector_size=2, distance_metric="COSINE"
     )
     return r.create_vector_store(data, owner_id=None, db=b.db, auth_key=b.auth)
 
@@ -83,11 +144,39 @@ def test_create_order_and_compensation(boundary):
     b = boundary
     create(b)
     assert b.events == ["physical", "metadata"]
+    first = b.runtime.create_store.call_args.kwargs["store_name"]
+    assert first != "new-store"
+    assert b.service.create_vector_store.call_args.kwargs["collection_name"] == first
+
+    # An ambiguous metadata commit must not destroy potentially live vectors.
     b.service.create_vector_store.side_effect = r.VectorStoreDBError("failure")
     with pytest.raises(HTTPException) as exc:
         create(b)
     assert exc.value.status_code == 500
-    b.runtime.delete_store.assert_called_once_with("store")
+    second = b.runtime.create_store.call_args.kwargs["store_name"]
+    assert second != first
+    b.runtime.delete_store.assert_not_called()
+
+    # A definite uniqueness conflict may compensate only its own collection.
+    b.service.create_vector_store.side_effect = r.DatabaseConflictError("duplicate")
+    with pytest.raises(HTTPException) as exc:
+        create(b)
+    assert exc.value.status_code == 409
+    third = b.runtime.create_store.call_args.kwargs["store_name"]
+    assert third not in (first, second, "new-store")
+    b.runtime.delete_store.assert_called_once_with(third)
+
+
+def test_duplicate_store_rejected_before_storage(boundary):
+    b = boundary
+    data = r.StoreCreate(
+        shared_id="store", name="test", vector_size=2, distance_metric="COSINE"
+    )
+    with pytest.raises(HTTPException) as exc:
+        r.create_vector_store(data, owner_id=None, db=b.db, auth_key=b.auth)
+    assert exc.value.status_code == 409
+    b.runtime.create_store.assert_not_called()
+    b.service.create_vector_store.assert_not_called()
 
 
 def test_storage_failure_prevents_db_creation(boundary):
@@ -191,6 +280,10 @@ def test_search_vector_contract_and_hits(boundary):
     assert hits[0]["meta_data"] == hits[0]["metadata"]
     assert b.runtime.query_store.call_args.kwargs["query_vector"] == [1, 0]
     assert b.runtime.query_store.call_args.kwargs["offset"] == 2
+    assert b.runtime.query_store.call_args.kwargs["filters"] == visibility_filter(
+        [], {"must": []}
+    )
+    assert TextSearch(query_text="embed on server").query_text == "embed on server"
     with pytest.raises(ValidationError):
         VectorSearch(query_text="embed on server")
     with pytest.raises(ValidationError):
@@ -201,11 +294,23 @@ def test_soft_and_hard_delete(boundary):
     b = boundary
     r.delete_vector_store("store", False, b.db, b.auth)
     b.runtime.delete_store.assert_not_called()
-    b.service.mark_vector_store_deleted.assert_called_once_with("store")
-    b.store.status = V.StatusEnum.deleted
+    with b.sessions() as check:
+        stored = check.get(VectorStore, "store")
+        assert stored.status == r.StoreStatus.deleted
+        assert stored.deleted_at is not None
+        assert not purge_started(stored)
+
+    def remove_collection(name):
+        # Permanent intent must already be committed before remote deletion.
+        with b.sessions() as check:
+            assert purge_started(check.get(VectorStore, "store"))
+        return {"status": "deleted"}
+
+    b.runtime.delete_store.side_effect = remove_collection
     r.delete_vector_store("store", True, b.db, b.auth)
     b.runtime.delete_store.assert_called_once_with("collection")
-    b.service.permanently_delete_vector_store.assert_called_once_with("store")
+    with b.sessions() as check:
+        assert check.get(VectorStore, "store") is None
 
 
 def test_file_delete_storage_before_metadata_and_missing_idempotent(boundary):
@@ -225,15 +330,44 @@ def test_file_delete_storage_before_metadata_and_missing_idempotent(boundary):
 
 def test_deleted_store_cannot_upsert(boundary):
     b = boundary
-    b.store.status = V.StatusEnum.deleted
-    with pytest.raises(HTTPException):
+    b.store.status = r.StoreStatus.deleted
+    b.db.commit()
+    with pytest.raises(HTTPException) as exc:
         r.upsert_vectors(
             VectorUpsert(texts=["x"], vectors=[[1, 0]], metadata=[{}]),
             "store",
             b.db,
             b.auth,
         )
+    assert exc.value.status_code == 404
     b.runtime.add_to_store.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["create", "upsert", "search", "delete"])
+def test_quarantined_owner_rejected_before_storage(boundary, operation):
+    b = boundary
+    b.db.add(
+        AccountErasure(
+            subject_hash=subject_hash("owner"), state="pending", created_at=1
+        )
+    )
+    b.db.commit()
+    with pytest.raises(HTTPException) as exc:
+        if operation == "create":
+            create(b)
+        elif operation == "upsert":
+            r.upsert_vectors(
+                VectorUpsert(texts=["x"], vectors=[[1, 0]], metadata=[{}]),
+                "store",
+                b.db,
+                b.auth,
+            )
+        elif operation == "search":
+            r.search_vectors(VectorSearch(query_vector=[1, 0]), "store", b.db, b.auth)
+        else:
+            r.delete_vector_store("store", True, b.db, b.auth)
+    assert exc.value.status_code == 409
+    assert not b.runtime.mock_calls
 
 
 def test_adapter_uses_persisted_collections_and_named_vectors(tmp_path):
@@ -297,9 +431,17 @@ def test_http_routes_auth_and_typed_validation(boundary):
         == 401
     )
     app.dependency_overrides[r.get_api_key] = lambda: b.auth
+    # Text is valid input, but a raw store has no verified embedding model.
+    response = client.post("/v1/vector-stores/store/search", json={"query_text": "x"})
+    assert response.status_code == 422
+    assert (
+        response.json()["detail"] == "Text search requires a verified embedding model."
+    )
+    b.runtime.query_store.assert_not_called()
     assert (
         client.post(
-            "/v1/vector-stores/store/search", json={"query_text": "x"}
+            "/v1/vector-stores/store/search",
+            json={"query_text": "x", "query_vector": [1, 0]},
         ).status_code
         == 422
     )
@@ -342,13 +484,13 @@ def test_db_validation_failure_is_before_commit(monkeypatch):
 
     db = Mock()
     monkeypatch.setattr(
-        V.VectorStoreRead,
+        r.StoreRead,
         "model_validate",
         Mock(side_effect=ValueError("schema failed")),
     )
     with pytest.raises(VectorStoreDBError):
         VectorStoreDBService(db).create_vector_store(
-            "store", "test", "owner", 2, "COSINE"
+            "store", "test", "owner", 2, "COSINE", collection_name="collection"
         )
     db.flush.assert_called_once()
     db.commit.assert_not_called()
@@ -358,9 +500,15 @@ def test_db_validation_failure_is_before_commit(monkeypatch):
 def test_physical_delete_failure_preserves_metadata(boundary):
     b = boundary
     b.runtime.delete_store.side_effect = RuntimeError("storage down")
-    with pytest.raises(HTTPException):
+    with pytest.raises(HTTPException) as exc:
         r.delete_vector_store("store", True, b.db, b.auth)
-    b.service.permanently_delete_vector_store.assert_not_called()
+    assert exc.value.status_code == 503
+    b.runtime.delete_store.assert_called_once_with("collection")
+    with b.sessions() as check:
+        stored = check.get(VectorStore, "store")
+        assert stored is not None
+        assert stored.status == r.StoreStatus.deleted
+        assert purge_started(stored)
 
 
 def test_file_success_uses_single_coordinated_operation(boundary):

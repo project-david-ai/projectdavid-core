@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import HTTPException
 from projectdavid_common.validation import StatusEnum
+from projectdavid_orm import IngestionActivity
 from sqlalchemy.engine import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -29,7 +30,7 @@ from src.api.entities_api.services.request_activity import (
 def drain_db(monkeypatch):
     engine = create_engine("sqlite:///:memory:")
     try:
-        for model in (User, ApiKey, Run):
+        for model in (User, ApiKey, Run, IngestionActivity):
             model.__table__.create(engine)
         erasures.create(engine)
         factory = sessionmaker(engine)
