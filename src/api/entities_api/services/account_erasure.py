@@ -28,6 +28,7 @@ from .erasure_state import (
     lock_user,
     subject_hash,
 )
+from .ingestion.activity import require_ingestion_drain
 from .request_activity import request_activity
 from .sandbox_drain import require_sandbox_drain
 
@@ -164,6 +165,10 @@ def erase_user(storage, user_id: str) -> None:
 
         if user is None or state != PENDING:
             _blocked()
+
+        # The quarantine and canonical lock prevent new activity admission.
+        # Do not touch physical resources while a detached worker may retain data.
+        require_ingestion_drain(db, user_id)
 
         tables = Base.metadata.tables
 
