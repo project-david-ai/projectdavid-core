@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, Dict, Optional
+from typing import Any, AsyncGenerator, Dict, Optional
 
 from projectdavid_common import ToolValidator
 from projectdavid_common.validation import StatusEnum
@@ -73,8 +73,21 @@ class FileSearchMixin:
         arguments_dict: Dict[str, Any],
         tool_call_id: Optional[str] = None,
         decision: Optional[Dict] = None,
-    ) -> None:
+    ) -> AsyncGenerator[str, None]:
         ts_start = asyncio.get_event_loop().time()
+
+        def emit(message: str, status: str = "running") -> str:
+            payload = {
+                "type": "file_search_status",
+                "run_id": run_id,
+                "origin_run_id": run_id,
+                "tool": "file_search",
+                "status": status,
+                "message": message,
+            }
+            if tool_call_id is not None:
+                payload["tool_call_id"] = tool_call_id
+            return json.dumps(payload)
 
         # ---[L2] SHARED INPUT VALIDATION ---
         validator = ToolValidator()
@@ -150,6 +163,7 @@ class FileSearchMixin:
 
         try:
             # 2. Search stores through the bounded native query service
+            yield emit("Searching files...")
             LOG.info(
                 "FileSearch ▸ Searching %d vector store(s) natively for run %s: %s",
                 len(vector_store_ids),
@@ -264,6 +278,15 @@ class FileSearchMixin:
                 len(aggregated),
             )
 
+            if not has_results and store_errors:
+                yield emit("File search failed.", status="error")
+            elif not has_results:
+                yield emit("No relevant results found.", status="warning")
+            elif store_errors:
+                yield emit("File search partially completed.", status="warning")
+            else:
+                yield emit("File search complete.", status="success")
+
         except Exception as exc:
             LOG.error(
                 "[%s] file_search HARD FAILURE action=%s exc=%s", run_id, action.id, exc
@@ -286,3 +309,4 @@ class FileSearchMixin:
                 LOG.exception(
                     "[%s] Critical failure during error surfacing: %s", run_id, inner
                 )
+            yield emit("File search failed.", status="error")

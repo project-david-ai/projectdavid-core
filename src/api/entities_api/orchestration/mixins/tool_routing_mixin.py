@@ -441,14 +441,18 @@ class ToolRoutingMixin:
                     yield chunk
 
             elif name == "file_search":
-                await self.handle_file_search(
-                    thread_id=thread_id,
-                    run_id=run_id,
-                    assistant_id=assistant_id,
-                    arguments_dict=args,
-                    tool_call_id=current_call_id,
-                    decision=decision,
-                )
+                async with aclosing(
+                    self.handle_file_search(
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        assistant_id=assistant_id,
+                        arguments_dict=args,
+                        tool_call_id=current_call_id,
+                        decision=decision,
+                    )
+                ) as search_stream:
+                    async for chunk in search_stream:
+                        yield chunk
 
             elif name == "read_web_page":
                 async for chunk in self.handle_read_web_page(

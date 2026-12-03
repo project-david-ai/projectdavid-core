@@ -68,14 +68,32 @@ def agent(monkeypatch):
 
 
 async def search(agent):
-    await agent.worker.handle_file_search(
-        "thread", "run", "assistant", {"query_text": "sample"}, "call"
-    )
+    return [
+        json.loads(event)
+        async for event in agent.worker.handle_file_search(
+            "thread", "run", "assistant", {"query_text": "sample"}, "call"
+        )
+    ]
 
 
 @pytest.mark.anyio
 async def test_agent_uses_run_owner_and_publication(agent):
-    await search(agent)
+    events = await search(agent)
+    assert events == [
+        {
+            "type": "file_search_status",
+            "run_id": "run",
+            "origin_run_id": "run",
+            "tool_call_id": "call",
+            "tool": "file_search",
+            "status": status,
+            "message": message,
+        }
+        for status, message in (
+            ("running", "Searching files..."),
+            ("success", "File search complete."),
+        )
+    ]
     agent.query.assert_called_once_with(
         agent.manager,
         owner_id="owner",
@@ -97,7 +115,7 @@ async def test_agent_uses_run_owner_and_publication(agent):
 @pytest.mark.parametrize("owner", [None, "", " "])
 async def test_agent_missing_owner_fails_closed(agent, owner):
     agent.worker._run_user_id = owner
-    await search(agent)
+    assert await search(agent) == []
     agent.native.submit_failed_tool_execution.assert_awaited_once()
     agent.native.create_action.assert_not_awaited()
     agent.native.get_vector_store.assert_not_awaited()
@@ -108,7 +126,8 @@ async def test_agent_missing_owner_fails_closed(agent, owner):
 @pytest.mark.anyio
 async def test_agent_unavailable_store_has_no_sdk_or_raw_fallback(agent):
     agent.query.side_effect = RuntimeError("Vector store unavailable.")
-    await search(agent)
+    events = await search(agent)
+    assert [event["status"] for event in events] == ["running", "error"]
     agent.processor.encode_text.assert_not_called()
     agent.query.assert_called_once()
     agent.manager.query_store.assert_not_called()
@@ -119,7 +138,8 @@ async def test_agent_unavailable_store_has_no_sdk_or_raw_fallback(agent):
 @pytest.mark.anyio
 async def test_agent_publication_failure_has_no_raw_fallback(agent):
     agent.query.side_effect = RuntimeError("publication unavailable")
-    await search(agent)
+    events = await search(agent)
+    assert [event["status"] for event in events] == ["running", "error"]
     agent.manager.query_store.assert_not_called()
     assert agent.native.submit_tool_output.await_args.kwargs["is_error"]
     agent.native.update_action_status.assert_awaited_once_with("action", "failed")
@@ -203,3 +223,49 @@ async def test_agent_searches_each_distinct_store_through_native_boundary(agent)
     agent.processor.encode_text.assert_not_called()
     agent.processor.encode_clip_text.assert_not_called()
     agent.manager.query_store.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_agent_status_precedes_retrieval_and_finishes_after_persistence(agent):
+    from contextlib import aclosing
+
+    async with aclosing(
+        agent.worker.handle_file_search(
+            "thread", "run", "assistant", {"query_text": "sample"}, "call"
+        )
+    ) as stream:
+        assert json.loads(await stream.__anext__())["status"] == "running"
+        agent.query.assert_not_called()
+        agent.native.submit_tool_output.assert_not_awaited()
+        assert json.loads(await stream.__anext__())["status"] == "success"
+        agent.query.assert_called_once()
+        agent.native.update_action_status.assert_awaited_once_with(
+            "action", "completed"
+        )
+        with pytest.raises(StopAsyncIteration):
+            await stream.__anext__()
+
+
+@pytest.mark.anyio
+async def test_agent_empty_search_emits_warning(agent):
+    agent.query.return_value = []
+    events = await search(agent)
+    assert [event["status"] for event in events] == ["running", "warning"]
+    assert agent.native.submit_tool_output.await_args.kwargs["is_error"]
+
+
+@pytest.mark.anyio
+async def test_agent_partial_search_emits_warning(agent):
+    agent.worker._resolve_vector_store_ids.return_value = ["first", "second"]
+    agent.query.side_effect = [agent.query.return_value, RuntimeError("unavailable")]
+    events = await search(agent)
+    assert [event["status"] for event in events] == ["running", "warning"]
+    assert not agent.native.submit_tool_output.await_args.kwargs["is_error"]
+
+
+@pytest.mark.anyio
+async def test_agent_output_persistence_failure_emits_error(agent):
+    agent.native.submit_tool_output.side_effect = [RuntimeError("unavailable"), None]
+    events = await search(agent)
+    assert [event["status"] for event in events] == ["running", "error"]
+    agent.native.update_action_status.assert_awaited_once_with("action", "failed")
