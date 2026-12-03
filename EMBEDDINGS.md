@@ -1,437 +1,84 @@
+# Native embeddings and file search
+
 ## Purpose
 
-Project David separates **embedding compute** from **vector storage**.
+Project David separates document and embedding compute from the public API and SDK. With native ingestion, the deployed platform owns both the vector compute and storage planes. The API is the authenticated tenancy boundary; a dedicated ingestion worker performs document processing and embedding computation.
 
-The SDK or consuming application performs document parsing, chunking, embedding generation, and query embedding locally. Project David Core owns the authenticated vector data plane and is the only component that communicates with Qdrant.
-
-This preserves a clean sovereignty boundary without forcing the Project David platform itself to carry heavyweight ML or GPU dependencies.
-
----
+The SDK is an HTTP client. It does not parse documents, generate embeddings, or connect directly to Qdrant.
 
 ## Architecture
 
 ```text
 Application / Agent
         |
-        | Project David SDK
-        |
-        +--> FileProcessor
-        |      - parse documents
-        |      - chunk text
-        |      - generate embeddings locally
-        |
-        +--> query embedding locally
-        |
-        | HTTPS / authenticated Project David API
+        | SDK / authenticated HTTP
         v
-Nginx :80
+Nginx / Core API
         |
-        v
-Project David Core API
+        +--> file storage and vector-store metadata
+        +--> ownership and ingestion admission
+        +--> native ingestion worker
+        |       - document parsing and chunking
+        |       - document and query embeddings
+        |       - indexing and similarity search
         |
-        +--> authentication / tenancy
-        +--> vector-store metadata
-        +--> collection lifecycle
-        +--> vector upsert
-        +--> vector search
-        +--> vector deletion
-        |
-        v
-Qdrant
-   internal network only
+        +--> internal Qdrant (vector storage and lifecycle)
 ```
 
-The consumer does **not** require direct network access to Qdrant.
-
----
-
-## Design Principle
-
-The architecture deliberately separates two concerns:
-
-### Compute plane
-
-Owned by the SDK or consuming application.
-
-Responsibilities:
-
-- document parsing;
-- text chunking;
-- embedding generation;
-- query embedding;
-- optional local ML acceleration;
-- selection of the embedding implementation.
-
-The current SDK uses `FileProcessor`, with `sentence-transformers` available through the optional `embeddings` extra.
-
-```text
-projectdavid[embeddings]
-```
-
-The base Project David SDK does not require embedding dependencies.
-
-### Storage plane
-
-Owned by Project David Core.
-
-Responsibilities:
-
-- authentication;
-- tenant ownership;
-- vector-store metadata;
-- Qdrant collection creation;
-- vector persistence;
-- vector search using an already-produced query vector;
-- file-vector deletion;
-- collection deletion.
-
-Qdrant remains an internal implementation detail of the runtime.
-
----
-
-## Why Embeddings Stay Client-Side
-
-Project David Core must not require a GPU, Torch, Sentence Transformers, or another heavyweight embedding runtime simply to operate vector stores.
-
-Keeping embedding compute outside Core provides several advantages:
-
-- Core remains lightweight.
-- Deployments without GPUs remain valid.
-- Applications can choose CPU or GPU embedding infrastructure independently.
-- Different consumers can use different embedding providers or models.
-- Qdrant remains centrally controlled without centralising ML compute.
-- The Project David API remains the sovereignty and tenancy boundary.
-
-This means Project David can own the vector **data plane** without owning the vector **compute plane**.
-
----
-
-## Vector Store Creation
-
-The SDK creates a vector store through the authenticated Project David API.
-
-```text
-SDK
-  |
-  | POST /v1/vector-stores
-  v
-Core
-  |
-  +--> create metadata
-  +--> create Qdrant collection
-```
-
-The SDK does not create the Qdrant collection directly.
-
----
-
-## File Ingestion
-
-File ingestion is split across the compute and storage planes.
-
-```text
-file
- |
- v
-SDK FileProcessor
- |
- +--> parse
- +--> chunk
- +--> embed
- |
- v
-[texts + vectors + metadata]
- |
- | authenticated HTTP
- v
-Project David Core
- |
- +--> validate ownership
- +--> persist vectors
- +--> persist file/vector metadata
- |
- v
-Qdrant
-```
-
-The SDK may include metadata such as:
-
-- file ID;
-- file name;
-- file path or declared document location;
-- chunk index;
-- line/page metadata;
-- caller-provided metadata.
-
-The `file_path` field is metadata associated with the document and does not imply that Qdrant or Core must be able to access a local filesystem path.
-
----
-
-## Vector Search
-
-Query embedding remains local.
-
-```text
-query text
-   |
-   v
-SDK embedding model
-   |
-   v
-query vector
-   |
-   | authenticated HTTP
-   v
-Project David Core
-   |
-   v
-Qdrant search
-   |
-   v
-normalised results
-   |
-   v
-SDK / application
-```
-
-Core receives the already-generated vector and performs the storage-side search.
-
-Core does not need to know which embedding model generated it.
-
-The application is responsible for ensuring that query vectors are compatible with the vectors stored in the collection.
-
----
-
-## Deletion
-
-Deletion is also routed through Core.
-
-For file deletion:
-
-```text
-SDK
-  |
-  | DELETE / authenticated API
-  v
-Core
-  |
-  +--> delete matching vectors
-  +--> update metadata
-  v
-Qdrant
-```
-
-For vector-store deletion:
-
-```text
-SDK
-  |
-  | DELETE / authenticated API
-  v
-Core
-  |
-  +--> delete collection
-  +--> delete/update store metadata
-  v
-Qdrant
-```
-
-The SDK no longer needs direct Qdrant access for either operation.
-
----
-
-## Network Boundary
-
-The supported path is:
-
-```text
-Consumer
-   |
-   v
-PROJECTDAVID_BASE_URL
-   |
-   v
-Nginx :80
-   |
-   v
-Project David Core
-   |
-   v
-Qdrant :6333
-```
-
-Qdrant is internal to the Project David deployment.
-
-There is intentionally:
-
-- no public Qdrant port requirement;
-- no `/qdrant` Nginx proxy;
-- no requirement for consumers to know the Qdrant hostname;
-- no requirement for Gideon or another application to join the Project David Docker network.
-
-Existing Nginx routing to the Core API is sufficient.
-
----
-
-## SDK Compatibility
-
-Historically, `VectorStoreClient` could construct a direct `VectorStoreManager` using a `vector_store_host`.
-
-That topology is no longer required for normal vector operations.
-
-Where retained for compatibility, `vector_store_host` should be considered legacy/deprecated configuration rather than part of the supported storage path.
-
-The supported contract is:
-
-```text
-base_url + API key
-```
-
-not:
-
-```text
-base_url + API key + Qdrant host
-```
-
----
-
-## Authentication and Tenancy
-
-All vector data-plane operations pass through Project David Core.
-
-This gives Core a single enforcement point for:
-
-- API-key authentication;
-- tenant ownership;
-- resource access;
-- metadata consistency;
-- collection lifecycle;
-- policy enforcement.
-
-A consumer cannot bypass those controls by speaking directly to Qdrant in the supported architecture.
-
----
-
-## Gideon
-
-Gideon consumes this architecture as a normal Project David application.
-
-Its vector path is:
-
-```text
-Gideon
-  |
-  +--> Project David SDK 1.113.0+
-  |
-  +--> local FileProcessor
-  +--> local embeddings
-  |
-  | PROJECTDAVID_BASE_URL
-  v
-Project David Nginx
-  |
-  v
-Project David Core
-  |
-  v
-internal Qdrant
-```
-
-Gideon therefore owns no Qdrant topology.
-
-It only needs:
-
-- the Project David API base URL;
-- a valid Project David API key;
-- the SDK embedding extra where local embeddings are required.
-
----
+The native ingestion worker owns its ML and document-processing dependencies in `ingestion_requirements.in` and `ingestion_reqs_hashed.txt`. The SDK does not require Torch, Sentence Transformers, Qdrant, or document-processing packages. The API image has its own requirements manifests.
 
 ## Installation
 
-Install the SDK with local embedding support:
-
 ```bash
-pip install "projectdavid[embeddings]>=1.113.0"
+pip install "projectdavid>=1.122.0"
 ```
 
-The optional extra currently provides the local embedding dependency without making it part of the base SDK installation.
+No SDK embedding extra or Qdrant host configuration is required. Use the Project David API base URL and API key.
 
----
+## Native vector stores
 
-## Runtime Responsibilities
+New native file-search stores use the server-selected embedding model. The native ingestion release uses `microsoft/harrier-oss-v1-0.6b@f9b9dc8d367d443f2479d27aa5d8d2850c0774ee`, with 1024-dimensional cosine vectors.
+
+A native store's embedding model and vector dimensions must remain consistent with its indexed content. Existing unmanaged stores are not converted by changing their metadata; migration requires reindexing source documents into a compatible native store.
+
+## File ingestion and retrieval
+
+1. Create a native vector store through the SDK or API.
+2. Upload the source document to Core's file storage.
+3. Attach the source file ID to the vector store. The attachment has its own ID, distinct from the source file ID.
+4. Observe the server-managed ingestion status: queued, processing, completed, or failed.
+5. Search using query text. The native worker generates the query embedding with the store's compatible model.
+6. Consume returned passages, scores, and available source metadata.
+
+```python
+from projectdavid import Entity
+
+client = Entity(base_url="http://localhost:80", api_key=api_key)
+vectors = client.vectors
+store = vectors.create_vector_store("documents")
+attachment = vectors.add_file_to_vector_store(store.id, "document.pdf")
+completed = vectors.wait_for_ingestion(store.id, attachment.id)
+hits = vectors.search_vector_store(store.id, "What does the document say?")
+```
+
+The attachment status is managed by Core and its worker, not by the SDK. Native stores do not accept caller-computed vector upserts. The separate unmanaged numerical-vector API remains available for legacy integrations.
+
+## Evidence and provenance
+
+Retrieved passages carry source identity, file name, chunk index and, where supported by the document parser, page and line metadata. Page and line metadata describe the extracted source text, not necessarily printed page or line labels. Chunk-level ranges must not be represented as exact field-level citations unless the field offset is established.
+
+## Deletion and network boundary
+
+Detach a document using the attachment ID. Detaching does not delete the original uploaded source file. Store deletion and source-file deletion remain distinct operations. Qdrant and the worker's query endpoint are internal services; consumers communicate only with the authenticated Core API.
+
+## Runtime responsibilities
 
 | Component | Responsibility |
 |---|---|
-| Application / Agent | Chooses when and why vector operations occur |
-| Project David SDK | Parsing, chunking, local embeddings, HTTP client |
-| Nginx | Public HTTP gateway |
-| Project David Core | Auth, tenancy, metadata, vector data-plane orchestration |
-| Qdrant | Vector persistence and similarity search |
+| Application / agent | Select stores, submit queries, consume evidence |
+| SDK | Authenticated HTTP operations, ingestion status polling |
+| Core API | Authentication, tenancy, file/store metadata, admission, lifecycle |
+| Native ingestion worker | Parsing, chunking, embedding, indexing, text-query execution |
+| Qdrant | Internal vector persistence and similarity search |
 
----
-
-## Non-Goals
-
-This architecture does not require Project David Core to:
-
-- run Sentence Transformers;
-- install Torch;
-- own a GPU;
-- parse arbitrary client documents;
-- generate query embeddings;
-- expose Qdrant publicly;
-- know the caller's local filesystem layout.
-
-It also does not prevent future server-side embedding implementations.
-
-A future server-native embedding provider or worker can be added behind an explicit abstraction without making heavyweight embedding compute mandatory for every Project David deployment.
-
----
-
-## Acceptance Criteria
-
-A deployment satisfies the intended architecture when all of the following are true:
-
-1. `VectorStoreClient` can create a vector store using only the Project David API.
-2. The consumer does not connect to `localhost:6333` or another Qdrant endpoint.
-3. `FileProcessor` performs document parsing and embedding locally.
-4. Text, vectors, and metadata are sent to Core over authenticated HTTP.
-5. Core persists those vectors into its internal Qdrant instance.
-6. Query text is embedded locally.
-7. Core accepts the query vector and performs vector search.
-8. File and store deletion are performed through Core.
-9. Core itself does not require `sentence-transformers`, Torch, or GPU support for normal vector persistence/search.
-10. Nginx requires no dedicated Qdrant proxy.
-
----
-
-## Summary
-
-The architecture is deliberately:
-
-```text
-local compute
-    +
-authenticated central storage
-```
-
-or, more specifically:
-
-```text
-SDK / application
-    = parsing + chunking + embeddings
-
-Project David Core
-    = auth + tenancy + vector-store lifecycle + storage API
-
-Qdrant
-    = internal vector database
-```
-
-The result is a vector architecture that preserves Project David's runtime boundary while avoiding unnecessary coupling between vector storage and embedding compute.
-"""
-
-path = Path("/mnt/data/EMBEDDINGS.md")
-path.write_text(content, encoding="utf-8")
-print(path)
+The retired SDK FileProcessor and local embedding extras are not part of the native SDK contract.

@@ -20,7 +20,7 @@ transformers>=4.33.0,<5.0.0
 
 # ------------------------------------------------------------------ #
 # Internal packages
-projectdavid[embeddings]>=1.120.0
+projectdavid>=1.122.0
 # <--Depends on projectdavid-orm
 projectdavid-services>=1.2.0
 projectdavid-orm>=1.19.0
@@ -44,3 +44,4 @@ opentelemetry-exporter-otlp
 opentelemetry-instrumentation-fastapi
 opentelemetry-instrumentation-asgi
 opentelemetry-instrumentation-requests
+qdrant-client>=1.20,<2
