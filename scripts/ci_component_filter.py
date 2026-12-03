@@ -14,6 +14,7 @@ COMPONENTS = (
     "training",
     "inference",
     "router",
+    "ingestion",
     "shared",
 )
 

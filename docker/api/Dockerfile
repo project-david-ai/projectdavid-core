@@ -142,7 +142,7 @@ RUN cp /tmp/alembic.ini /app/alembic.ini \
 RUN dos2unix /app/init_and_run_api.sh && chmod +x /app/init_and_run_api.sh
 
 ENV PYTHONUNBUFFERED=1
-ENV PYTHONPATH=/app/src/api
+ENV PYTHONPATH=/app:/app/src/api
 
 EXPOSE 9000
 

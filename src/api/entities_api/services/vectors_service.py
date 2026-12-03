@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from src.api.entities_api.models.models import Assistant, VectorStore, VectorStoreFile
+from src.api.entities_api.services.ingestion.native_api import StoreRead
 
 StatusEnum = ValidationInterface.StatusEnum
 logging_utility = UtilsInterface.LoggingUtility()
@@ -56,13 +57,17 @@ class VectorStoreDBService:
         vector_size: int,
         distance_metric: str,
         config: Optional[dict] = None,
+        *,
+        collection_name: str,
+        embedding_model: str | None = None,
     ) -> ValidationInterface.VectorStoreRead:
         """Creates the VectorStore metadata record in the database."""
         new_store = VectorStore(
             id=shared_id,
             name=name,
             user_id=user_id,
-            collection_name=shared_id,
+            collection_name=collection_name,
+            embedding_model=embedding_model,
             vector_size=vector_size,
             distance_metric=distance_metric,
             config=config or {},
@@ -74,7 +79,7 @@ class VectorStoreDBService:
         try:
             self.db.flush()
             self.db.refresh(new_store)
-            result = ValidationInterface.VectorStoreRead.model_validate(new_store)
+            result = StoreRead.model_validate(new_store)
             self.db.commit()
             return result
         except IntegrityError as e:
@@ -105,7 +110,7 @@ class VectorStoreDBService:
         if not store:
             raise VectorStoreNotFoundError(f"Store ID '{vector_store_id}' not found.")
         if store.status == StatusEnum.deleted:
-            return ValidationInterface.VectorStoreRead.model_validate(store)
+            return StoreRead.model_validate(store)
 
         now = int(time.time())
         store.status = StatusEnum.deleted
@@ -114,7 +119,7 @@ class VectorStoreDBService:
         try:
             self.db.commit()
             self.db.refresh(store)
-            return ValidationInterface.VectorStoreRead.model_validate(store)
+            return StoreRead.model_validate(store)
         except Exception as e:
             self.db.rollback()
             raise VectorStoreDBError(f"DB error marking store deleted: {e}") from e
@@ -137,9 +142,7 @@ class VectorStoreDBService:
     ) -> Optional[ValidationInterface.VectorStoreRead]:
         """Retrieves a vector store by its primary ID."""
         store = self.db.get(VectorStore, vector_store_id)
-        return (
-            ValidationInterface.VectorStoreRead.model_validate(store) if store else None
-        )
+        return StoreRead.model_validate(store) if store else None
 
     def get_vector_store_by_collection_name(
         self, collection_name: str
@@ -150,9 +153,7 @@ class VectorStoreDBService:
             .filter(VectorStore.collection_name == collection_name)
             .first()
         )
-        return (
-            ValidationInterface.VectorStoreRead.model_validate(store) if store else None
-        )
+        return StoreRead.model_validate(store) if store else None
 
     def get_stores_by_user(
         self, user_id: str
@@ -165,10 +166,7 @@ class VectorStoreDBService:
             )
             .all()
         )
-        return [
-            ValidationInterface.VectorStoreRead.model_validate(store)
-            for store in stores
-        ]
+        return [StoreRead.model_validate(store) for store in stores]
 
     def create_vector_store_file(
         self,
@@ -253,6 +251,7 @@ class VectorStoreDBService:
             .filter(
                 VectorStoreFile.vector_store_id == vector_store_id,
                 VectorStoreFile.file_path == file_path,
+                VectorStoreFile.source_file_id.is_(None),
             )
             .first()
         )
@@ -378,4 +377,4 @@ class VectorStoreDBService:
         active = [
             vs for vs in assistant.vector_stores if vs.status != StatusEnum.deleted
         ]
-        return [ValidationInterface.VectorStoreRead.model_validate(vs) for vs in active]
+        return [StoreRead.model_validate(vs) for vs in active]

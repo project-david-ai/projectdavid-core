@@ -28,6 +28,11 @@ from src.api.entities_api.models.models import File as FileModel
 from src.api.entities_api.models.models import User
 from src.api.entities_api.services.erasure_state import erasure_state
 from src.api.entities_api.services.file_service import FileService
+from src.api.entities_api.services.ingestion.source_deletion import (
+    delete_source,
+    remove_samba_replicas,
+    soft_delete_source,
+)
 from src.api.entities_api.services.request_activity import track_authenticated_request
 
 load_dotenv()
@@ -324,14 +329,29 @@ def delete_file_endpoint(
         file_id,
     )
 
-    if not FileService(db).delete_file_by_id(
-        file_id,
-        user_id=user_id,
-    ):
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND,
-            "File not found",
+    try:
+        removed = delete_source(
+            db,
+            user_id,
+            file_id,
+            eligible=lambda source, replicas: True,
+            remove_replicas=remove_samba_replicas,
         )
+        if not removed:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        logging_utility.error(
+            "Source deletion incomplete for %s: %s", file_id, type(exc).__name__
+        )
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "File deletion could not be confirmed. Retry the request.",
+        ) from exc
 
     return FileDeleteResponse(
         id=file_id,
@@ -363,14 +383,15 @@ def soft_delete_file_endpoint(
         file_id,
     )
 
-    if not FileService(db).soft_delete_file_by_id(
-        file_id,
-        user_id=user_id,
-    ):
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND,
-            "File not found or already deleted",
-        )
+    try:
+        if not soft_delete_source(db, user_id, file_id):
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, "File not found or already deleted"
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return FileDeleteResponse(
         id=file_id,

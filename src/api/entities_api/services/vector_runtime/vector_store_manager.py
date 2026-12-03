@@ -12,6 +12,11 @@ from qdrant_client import QdrantClient
 from qdrant_client.http import models as qdrant  # unified import
 from qdrant_client.models import Filter
 
+from src.api.entities_api.services.ingestion.payload_contract import (
+    MANAGED_MARKER,
+    validate_raw_metadata,
+)
+
 from .base_vector_store import (
     BaseVectorStore,
     StoreExistsError,
@@ -142,6 +147,8 @@ class VectorStoreManager(BaseVectorStore):
             raise ValueError(
                 "texts, vectors and metadata must have equal non-zero lengths"
             )
+        validate_raw_metadata(metadata)
+
         v_cfg = self.client.get_collection(store_name).config.params.vectors
         if isinstance(v_cfg, dict):
             if vector_name is None and len(v_cfg) == 1:
@@ -257,13 +264,16 @@ class VectorStoreManager(BaseVectorStore):
             cond = qdrant.FieldCondition(
                 key="file_path", match=qdrant.MatchValue(value=file_path)
             )
-            self.client.delete(
+            predicate = qdrant.Filter.model_validate(
+                {"must": [cond, {"is_empty": {"key": MANAGED_MARKER}}]}
+            )
+            result = self.client.delete(
                 collection_name=store_name,
-                points_selector=qdrant.FilterSelector(
-                    filter=qdrant.Filter(must=[cond])
-                ),
+                points_selector=qdrant.FilterSelector(filter=predicate),
                 wait=True,
             )
+            if result.status != qdrant.UpdateStatus.COMPLETED:
+                raise VectorStoreError("Raw vector deletion was not confirmed")
             return {
                 "deleted_file": file_path,
                 "store_name": store_name,

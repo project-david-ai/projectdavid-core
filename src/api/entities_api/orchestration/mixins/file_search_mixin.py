@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from typing import Any, Dict, Optional
 
 from projectdavid_common import ToolValidator
 from projectdavid_common.validation import StatusEnum
 
+from src.api.entities_api.services.ingestion.text_search import (
+    TextSearch,
+    query_text_store,
+)
 from src.api.entities_api.services.logging_service import LoggingUtility
+from src.api.entities_api.services.request_activity import run_tracked_sync
 
 # Server-side native DB manager
 from src.api.entities_api.services.vector_runtime.vector_store_manager import (
@@ -96,6 +100,21 @@ class FileSearchMixin:
 
         query_text: str = arguments_dict.get("query_text", "")
 
+        # Capture the persisted run owner once, before concurrent retrieval.
+        owner_id = getattr(self, "_run_user_id", None)
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            await self._native_exec.submit_failed_tool_execution(
+                tool_name="file_search",
+                run_id=run_id,
+                thread_id=thread_id,
+                assistant_id=assistant_id,
+                tool_call_id=tool_call_id,
+                error_message="File search unavailable: missing run owner.",
+                function_args=arguments_dict,
+                decision=decision,
+            )
+            return
+
         # ---[L3] RESOLVE VECTOR STORES FROM tool_resources ---
         vector_store_ids = await self._resolve_vector_store_ids(assistant_id)
 
@@ -130,7 +149,7 @@ class FileSearchMixin:
             return
 
         try:
-            # 2. Fan out — search every vector store concurrently
+            # 2. Search stores through the bounded native query service
             LOG.info(
                 "FileSearch ▸ Searching %d vector store(s) natively for run %s: %s",
                 len(vector_store_ids),
@@ -149,37 +168,19 @@ class FileSearchMixin:
                     except (ValueError, TypeError):
                         top_k_val = 5
 
-                    # A: Fetch metadata natively directly from the database!
-                    store_info = await self._native_exec.get_vector_store(vid)
-
-                    if not store_info:
-                        raise Exception(
-                            f"Vector store '{vid}' not found in the database."
-                        )
-
-                    # B: Local Embedding (Reusing SDK's loaded model to save RAM)
-                    file_processor = self.project_david_client.vectors.file_processor
-                    if store_info.vector_size == 1024:
-                        vec_array = await asyncio.to_thread(
-                            file_processor.encode_clip_text, query_text
-                        )
-                        vector_field = "caption_vector"
-                    else:
-                        vec_array = await asyncio.to_thread(
-                            file_processor.encode_text, query_text
-                        )
-                        vector_field = None
-
-                    query_vector = vec_array.tolist()
-
-                    # C: Direct Qdrant query
-                    raw_hits = await asyncio.to_thread(
-                        vector_manager.query_store,
-                        store_name=store_info.collection_name,
-                        query_vector=query_vector,
+                    # The shared boundary authorizes the run owner, captures
+                    # the physical store identity, encodes and rechecks publication.
+                    data = TextSearch(
+                        query_text=query_text,
                         top_k=top_k_val,
                         filters=arguments_dict.get("filters"),
-                        vector_field=vector_field,
+                    )
+                    raw_hits = await run_tracked_sync(
+                        query_text_store,
+                        vector_manager,
+                        owner_id=owner_id,
+                        store_id=vid,
+                        data=data,
                     )
 
                     for h in raw_hits:
@@ -189,9 +190,11 @@ class FileSearchMixin:
                 except Exception as exc:
                     return vid, None, exc
 
-            outcomes = await asyncio.gather(
-                *[_search_one(vid) for vid in vector_store_ids]
-            )
+            # One encoder slot per worker. Do not fan out requests against
+            # our own capacity, or search the same store twice.
+            outcomes = [
+                await _search_one(vid) for vid in dict.fromkeys(vector_store_ids)
+            ]
 
             # 3. Aggregate results
             aggregated: list = []
