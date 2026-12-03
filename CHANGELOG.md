@@ -1,3 +1,10 @@
+# [1.69.0](https://github.com/project-david-ai/projectdavid-core/compare/v1.68.1...v1.69.0) (2026-12-03)
+
+
+### Features
+
+* **file-search:** emit native retrieval lifecycle events ([c30012e](https://github.com/project-david-ai/projectdavid-core/commit/c30012e44d8eb1a6abb5e9a6a963776eb7759201))
+
 ## [1.68.1](https://github.com/project-david-ai/projectdavid-core/compare/v1.68.0...v1.68.1) (2026-12-03)
 
 
