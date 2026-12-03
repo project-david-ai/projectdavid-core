@@ -1,88 +1,48 @@
 # Vector data-plane boundary
 
-Core owns authenticated vector storage operations and internal Qdrant connectivity.
-The SDK keeps document parsing, chunking, and optional local embedding computation.
-No embedding implementation was moved into Core.
+## Current architecture: native ingestion
 
-## Gateway and configuration
+Core owns authenticated vector-store operations, tenant isolation and lifecycle metadata. Its dedicated ingestion worker owns document processing and embedding compute. Qdrant remains internal to the platform. The SDK is an authenticated HTTP client and does not depend on local embedding or document-processing libraries.
 
-NGINX_CHANGE_REQUIRED=NO
+This supersedes the earlier client-side embedding architecture. The unmanaged numerical-vector API remains a separate compatibility path; native stores use server-managed ingestion and text search.
 
-Both Platform Nginx configurations route `/v1/vector-stores/...` through `location /`
-to `api:9000`. Both compose configurations keep Qdrant on the internal network,
-without published host ports, and supply `QDRANT_URL=http://qdrant:6333` to Core.
-Platform source was not changed.
+## Gateway and dependency ownership
 
-Core runtime and the soft-delete purge daemon use `QDRANT_URL`, defaulting to
-`http://qdrant:6333`. Collection state comes from Qdrant, without `active_stores`.
-The public SDK vector client uses `base_url`, `PROJECTDAVID_BASE_URL`, or legacy
-`BASE_URL`, with API-key authentication. Explicit `vector_store_host` arguments
-remain accepted but warn and have no effect on network topology.
+Consumers use the Core API base URL and API key through the existing gateway. No public Qdrant port or dedicated Qdrant gateway route is required. The worker query endpoint is internal to the deployment.
 
-## Operations
+- API container: `api_unhashed_reqs.txt` and `api_reqs_hashed.txt`.
+- Native ingestion container: `ingestion_requirements.in` and `ingestion_reqs_hashed.txt`.
+- SDK: `projectdavid>=1.122.0`, without local embedding extras.
 
-- `POST /v1/vector-stores`: create the physical collection before DB metadata;
-  compensate physical creation if metadata creation fails. Never replace an
-  existing collection. Storage details are omitted from public failure messages.
-- `POST /v1/vector-stores/{id}/vectors`: accept already-computed vectors. The
-  request extends the shared `VectorStoreAddRequest`, accepts `metadata` or
-  `meta_data`, and optionally accepts a shared file-create model under `file`.
-  A file upload sends chunks, vectors, payload metadata, and file metadata in
-  one operation. Core enforces file identity in payloads and removes the new
-  point IDs if the file metadata transaction fails.
-- `POST /v1/vector-stores/{id}/search`: accept `query_vector`, never query text or
-  client Qdrant topology. Preserve filters, named vector selection, score
-  threshold, offset, and top-k. Return shared search-result semantics plus
-  `id`, `vector_id`, `metadata`, and `meta_data` aliases.
-- Soft delete only changes DB metadata. Hard delete removes the Qdrant collection
-  before DB metadata, and an already-absent collection is treated as success.
-- File delete removes matching `file_path` vectors before deleting its DB record;
-  a repeated deletion does not decrement the file count again.
-- Deleted stores are rejected by normal read, search, upsert, and file operations.
-  File-status updates also check that the file belongs to the requested store.
+The ingestion worker explicitly declares its embedding, document-processing and vector-storage dependencies. Native ingestion does not rely on an SDK FileProcessor or a consumer's local ML environment.
 
-Limits: 256 vectors per upsert, 4096 dimensions, 65536 characters per text,
-8 MiB serialized upsert body, finite numeric values, top-k 1–100, offset 0–10000,
-and 64 KiB search filters. Oversized documents require smaller upload batches;
-the current SDK single-file helper submits one coordinated batch.
+## Native API contract
 
-SDK write requests are not automatically replayed after a network timeout,
-preventing blind duplicate inserts. As with any Qdrant/SQL boundary, compensation
-is best-effort; a process crash or failure of the compensation itself can leave
-orphaned collections or points. Such failures are logged by Core.
+| Operation | Endpoint | Contract |
+|---|---|---|
+| Create store | `POST /v1/vector-stores` | Native embedding model, compatible dimensions and distance metric |
+| Upload source | `POST /v1/uploads` | Multipart file with purpose `assistants` |
+| Attach source | `POST /v1/vector-stores/{id}/files` | `source_file_id`; server-managed asynchronous ingestion |
+| List attachments | `GET /v1/vector-stores/{id}/files` | Attachment IDs, source IDs, status and ingestion metadata |
+| Read attachment | `GET /v1/vector-stores/{id}/files/{association_id}` | Poll ingestion state |
+| Search | `POST /v1/vector-stores/{id}/search` | `query_text`, optional `top_k`, `filters`, `score_threshold`, `offset` |
+| Detach source | `DELETE /v1/vector-stores/{id}/files/{association_id}` | Remove association/indexed content; retain original source |
+| Delete store | `DELETE /v1/vector-stores/{id}` | Soft delete by default; `permanent=true` for hard deletion |
 
-## Optional embeddings
+Native search accepts query text (1–4096 characters) with top-k 1–100 and offset 0–10000. Native search does not accept caller-supplied query vectors; native stores reject raw vector upserts. Search results include passage text, score, identifiers and source metadata.
 
-SDK HEAD was version 1.112.0 before these changes, with no optional embedding extra.
-`projectdavid[embeddings]` now declares sentence-transformers; `text-embeddings`
-is a compatibility alias for existing Core image requirements. Base SDK use and
-vector-client construction do not load sentence-transformers or Torch.
-Missing embedding dependencies produce the existing FileProcessor install message
-only when a method actually needs embeddings. FileProcessor kwargs are honored.
-Core package metadata also moves its existing sentence-transformers requirement
-into an optional `embeddings` extra. The existing native file-search path still
-uses the SDK FileProcessor and needs that optional embedding capability.
+## Tenancy and lifecycle
+
+Core authenticates resource operations and validates ownership of stores and source files. Native attachment admission is server-managed and coordinates with account erasure state. Attachment identity is distinct from source-file identity. Clients observe ingestion state rather than mutating it.
+
+Native provenance includes source-file identity, file name, chunk index and available parser-generated page/line metadata. A chunk's line range is not automatically a field-level citation.
+
+## Legacy compatibility
+
+Unmanaged stores retain the numerical-vector operations needed by existing integrations. Do not submit unmanaged raw vectors to native stores or change an existing store's dimensions/model as a substitute for reindexing. Legacy store migration is a separate operation.
 
 ## Validation and release acceptance
 
-Focused Core tests exercise routing/auth, ownership, input validation, operation
-ordering, compensation, soft/hard/file deletion, DB count updates, and persisted
-Qdrant state across client restart. Qdrant tests use local storage, not Docker.
-SDK tests exercise local FileProcessor calls followed by HTTP requests,
-deprecation behavior, missing ML dependencies, and gateway authentication.
+Verify API and SDK store creation, source upload and attachment, completion polling, text search, and source provenance against a deployed native ingestion worker. Verify tenant isolation, detachment, soft/hard deletion and erasure separately. For multi-turn file search, validate orchestration completion and response latency independently of retrieval success.
 
-Validation result: 33 Core tests passed (26 vector-boundary tests and 7 existing
-router tests); all 70 SDK unit tests passed. Both repository diffs passed
-`git diff --check`, and the implementation diff was reviewed.
-
-No local Docker builds, commits, pushes, CI triggers, or deployments were run.
-The existing user modification to `tests/integration/orc_fc_events.py` was left
-byte-for-byte unchanged.
-
-After publishing/deploying Core through CI and installing the matching released
-SDK with its embeddings extra, use Gideon with
-`PROJECTDAVID_BASE_URL=http://localhost:80`. Configure no Qdrant host or port.
-Create a store, add a local document, search it, delete its file, soft-delete a
-store, and hard-delete a store. Confirm requests go to the gateway, embeddings
-are created locally, and hard deletion still succeeds after restarting Core.
-This deployment-dependent live acceptance has not yet been performed.
+Earlier client-side embedding acceptance results do not establish native ingestion or account-erasure acceptance.
