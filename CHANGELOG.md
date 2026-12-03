@@ -1,3 +1,11 @@
+## [1.68.1](https://github.com/project-david-ai/projectdavid-core/compare/v1.68.0...v1.68.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **api:** correct Python import path for soft-delete purge daemons ([4f2c913](https://github.com/project-david-ai/projectdavid-core/commit/4f2c91340d06bd7d39ece459e2661263d610ee2d))
+* **deps:** align Core with native ingestion SDK ([988df0b](https://github.com/project-david-ai/projectdavid-core/commit/988df0b7f39e1415eba000f53a51d096d0b9d9e3))
+
 # [1.68.0](https://github.com/project-david-ai/projectdavid-core/compare/v1.67.1...v1.68.0) (2026-12-03)
 
 
