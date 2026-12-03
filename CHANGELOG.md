@@ -1,3 +1,33 @@
+# [1.68.0](https://github.com/project-david-ai/projectdavid-core/compare/v1.67.1...v1.68.0) (2026-12-03)
+
+
+### Bug Fixes
+
+* **ingestion:** apply purge retention to runtime daemons ([e21cff1](https://github.com/project-david-ai/projectdavid-core/commit/e21cff196a8525aebc98e80521f88c537fa2accc))
+* **ingestion:** resolve E402 import ordering ([dde0827](https://github.com/project-david-ai/projectdavid-core/commit/dde08272110aa9ddf0265218c1996b788038e6ff))
+* **ingestion:** retain recovery locators until physical deletion is confirmed ([e821134](https://github.com/project-david-ai/projectdavid-core/commit/e821134116f0efbc0c40953ae88d4faf81e49a50))
+
+
+### Features
+
+* **ci:** build and publish native ingestion worker ([003a9e8](https://github.com/project-david-ai/projectdavid-core/commit/003a9e84d29f7b5d5335661ddd658a205db236e3))
+* **db:** add durable native vector ingestion schema ([bf1f626](https://github.com/project-david-ai/projectdavid-core/commit/bf1f626bdeeb565ad9b08267696b027e67e799b9))
+* **ingestion:** enforce durable whole-store deletion fencing ([1236a9f](https://github.com/project-david-ai/projectdavid-core/commit/1236a9f70dd10070ece11fe73a537c004ae5355a))
+* **ingestion:** enforce durable worker drain before account erasure ([600148b](https://github.com/project-david-ai/projectdavid-core/commit/600148b36f2978dff37403678afbf77dae84d151))
+* **ingestion:** enforce generation-scoped vector publication ([5d3557b](https://github.com/project-david-ai/projectdavid-core/commit/5d3557b02ff430d11b9c3dcb07120d62334643ae))
+* **ingestion:** enforce publication visibility at HTTP boundary ([6064db4](https://github.com/project-david-ai/projectdavid-core/commit/6064db4c404dec104add4be759335f0907f1448e))
+* **ingestion:** enforce tenant-scoped publication in agent file search ([5dcd9c5](https://github.com/project-david-ai/projectdavid-core/commit/5dcd9c56e5d23e91af474ac1e85246d4373ddad3))
+* **ingestion:** expose native document admission and status API ([b67b314](https://github.com/project-david-ai/projectdavid-core/commit/b67b314b413d9a0e5542345ece4e88f960fc428b))
+* **ingestion:** implement durable tenant-scoped ingestion lifecycle ([ed30ef2](https://github.com/project-david-ai/projectdavid-core/commit/ed30ef241242ec90c4b9e3eee47b8c7946aac19b))
+* **ingestion:** implement native document processing and vector execution ([d46f041](https://github.com/project-david-ai/projectdavid-core/commit/d46f0414e5454f887645661e813d867ee2d4e382))
+* **ingestion:** implement native document worker runtime ([c3854f3](https://github.com/project-david-ai/projectdavid-core/commit/c3854f3deb3cf05f4ebaa09e861443522595b497))
+* **ingestion:** integrate native query transport and text search ([a4b3593](https://github.com/project-david-ai/projectdavid-core/commit/a4b3593c538ba926d73e22491d7756f2ec8bbfa3))
+* **ingestion:** integrate transactional source deletion ([865cd58](https://github.com/project-david-ai/projectdavid-core/commit/865cd586490358d8c0b57a803c25921b1bd8531b))
+* **ingestion:** provision dedicated CPU embedding worker ([f02ac64](https://github.com/project-david-ai/projectdavid-core/commit/f02ac64177c783e2d7eb8b26c2278389eec390ac))
+* **ingestion:** qualify and pin Harrier embedding runtime ([60c6adc](https://github.com/project-david-ai/projectdavid-core/commit/60c6adca0f13b8491ee6a06609c9c10b60dcacd2))
+* **ingestion:** reconcile deleted sources and reclaim orphaned generations ([781c356](https://github.com/project-david-ai/projectdavid-core/commit/781c3569a0e89c78a60f7d038e88973b652232e6))
+* **ingestion:** support safe detachment and generation reclamation ([1027c91](https://github.com/project-david-ai/projectdavid-core/commit/1027c91f02debd630afefcfc629b9e58d7777b70))
+
 ## [1.67.1](https://github.com/project-david-ai/projectdavid-core/compare/v1.67.0...v1.67.1) (2026-12-01)
 
 
