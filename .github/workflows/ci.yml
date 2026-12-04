@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
       recovery_tag:
@@ -46,7 +46,7 @@ jobs:
         uses: dorny/paths-filter@v4.0.3
         with:
           # Existing pushes compare against the preceding commit.
-          # PRs compare against main.
+          # PRs compare against their target branch.
           base: ${{ github.event_name == 'push' && !github.event.created && github.event.before || '' }}
 
           # Negative patterns exclude matches.
@@ -542,68 +542,6 @@ jobs:
           if changed "$INGESTION_CHANGED"; then
             echo "| ingestion-worker | \`dev-${SHORT_SHA}\` |" >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: "📦 Update staging repo docker-compose.yml"
-        env:
-          STAGING_REPO_PAT: ${{ secrets.STAGING_REPO_PAT }}
-          SHORT_SHA: ${{ steps.sha.outputs.SHORT_SHA }}
-          API_CHANGED: ${{ needs.changes.outputs.api }}
-          SANDBOX_CHANGED: ${{ needs.changes.outputs.sandbox }}
-          TRAINING_CHANGED: ${{ needs.changes.outputs.training }}
-          INFERENCE_CHANGED: ${{ needs.changes.outputs.inference }}
-          ROUTER_CHANGED: ${{ needs.changes.outputs.router }}
-          INGESTION_CHANGED: ${{ needs.changes.outputs.ingestion }}
-          SHARED_CHANGED: ${{ needs.changes.outputs.shared }}
-        run: |
-          git clone https://x-access-token:${STAGING_REPO_PAT}@github.com/project-david-ai/projectdavid-platform-staging.git /tmp/staging
-          cd /tmp/staging
-
-          # A tag substitution cannot introduce a new Compose service.
-          # Publish the dev images, but leave the previous stack pinned until
-          # the staging provisioning change has been landed independently.
-          if ! grep -Eq '^[[:space:]]+ingestion-worker:[[:space:]]*$' docker-compose.yml ||
-             ! grep -Eq 'image:[[:space:]]+thanosprime/projectdavid-core-ingestion-worker:dev-[a-f0-9]{8}([[:space:]]|$)' docker-compose.yml; then
-            echo "::warning::Staging Compose needs native ingestion provisioning; leaving all existing image pins unchanged."
-            exit 0
-          fi
-
-          git config user.email "ci@projectdavid.ai"
-          git config user.name "Project David CI"
-
-          changed() {
-            [ "$1" = "true" ] || [ "$SHARED_CHANGED" = "true" ]
-          }
-
-          if changed "$API_CHANGED"; then
-            sed -i -E "s|(thanosprime/projectdavid-core-api:)dev-[a-f0-9]{8}|\1dev-${SHORT_SHA}|g" docker-compose.yml
-          fi
-
-          if changed "$SANDBOX_CHANGED"; then
-            sed -i -E "s|(thanosprime/projectdavid-core-sandbox:)dev-[a-f0-9]{8}|\1dev-${SHORT_SHA}|g" docker-compose.yml
-          fi
-
-          if changed "$TRAINING_CHANGED"; then
-            sed -i -E "s|(thanosprime/projectdavid-core-training-api:)dev-[a-f0-9]{8}|\1dev-${SHORT_SHA}|g" docker-compose.yml
-            sed -i -E "s|(thanosprime/projectdavid-core-training-worker:)dev-[a-f0-9]{8}|\1dev-${SHORT_SHA}|g" docker-compose.yml
-          fi
-
-          if changed "$INFERENCE_CHANGED"; then
-            sed -i -E "s|(thanosprime/projectdavid-core-inference-worker:)dev-[a-f0-9]{8}|\1dev-${SHORT_SHA}|g" docker-compose.yml
-          fi
-
-          if changed "$ROUTER_CHANGED"; then
-            sed -i -E "s|(thanosprime/projectdavid-core-router:)dev-[a-f0-9]{8}|\1dev-${SHORT_SHA}|g" docker-compose.yml
-          fi
-
-          if changed "$INGESTION_CHANGED"; then
-            sed -i -E "s|(thanosprime/projectdavid-core-ingestion-worker:)dev-[a-f0-9]{8}|\1dev-${SHORT_SHA}|g" docker-compose.yml
-          fi
-
-          git add docker-compose.yml
-          git diff --cached --quiet && echo "No staging pin changes to commit" && exit 0
-
-          git commit -m "chore(deps): pin changed staging images to dev-${SHORT_SHA} [skip ci]"
-          git push origin main
 
   # ──────────────────────────────────────────────────────────────────────────
   #  🚀 Build & Publish Production Images (MAIN only)
