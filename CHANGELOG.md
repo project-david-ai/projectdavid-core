@@ -1,3 +1,10 @@
+## [1.69.1](https://github.com/project-david-ai/projectdavid-core/compare/v1.69.0...v1.69.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **inference:** preserve SSE connections during long-running agentic workflows ([2ad7a29](https://github.com/project-david-ai/projectdavid-core/commit/2ad7a295322ef58ab0e1f1151df4f524a31a4280))
+
 # [1.69.0](https://github.com/project-david-ai/projectdavid-core/compare/v1.68.1...v1.69.0) (2026-12-03)
 
 
