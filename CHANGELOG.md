@@ -1,3 +1,10 @@
+## [1.69.2](https://github.com/project-david-ai/projectdavid-core/compare/v1.69.1...v1.69.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **ci:** remove decommissioned staging repository integration ([8a06b62](https://github.com/project-david-ai/projectdavid-core/commit/8a06b627615353624a19ac3e595f81ce81571071))
+
 ## [1.69.1](https://github.com/project-david-ai/projectdavid-core/compare/v1.69.0...v1.69.1) (2026-12-04)
 
 
