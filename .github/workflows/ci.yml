@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
     inputs:
       recovery_tag:
@@ -46,7 +46,7 @@ jobs:
         uses: dorny/paths-filter@v4.0.3
         with:
           # Existing pushes compare against the preceding commit.
-          # PRs compare against main.
+          # PRs compare against their target branch.
           base: ${{ github.event_name == 'push' && !github.event.created && github.event.before || '' }}
 
           # Negative patterns exclude matches.
