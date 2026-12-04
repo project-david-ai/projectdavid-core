@@ -560,7 +560,9 @@ jobs:
     concurrency: core-production-publish
     if: |
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
+      (github.run_attempt == '1' || github.triggering_actor == 'frankie336') &&
+      ((github.event_name == 'workflow_dispatch' &&
+        github.actor == 'frankie336' && github.triggering_actor == 'frankie336') ||
         (github.event_name == 'push' &&
           !contains(github.event.head_commit.message, '[skip ci]') &&
           !contains(github.event.head_commit.message, 'chore(release)')))
