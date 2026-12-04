@@ -3,7 +3,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Dict, List, Literal, Optional
 
-from anyio import CancelScope
+from anyio import CancelScope, Event, Lock, create_task_group, sleep
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from projectdavid_common import ValidationInterface
@@ -54,13 +54,55 @@ async def _closing_execution(iterator):
 
 
 class _ExecutionStreamingResponse(StreamingResponse):
-    """Finalize the response iterator in the task that consumed it."""
+    """Keep the SSE transport alive without changing execution task ownership."""
+
+    heartbeat_interval = 15.0
 
     async def stream_response(self, send):
-        # In particular, send() can fail while the iterator is suspended at
-        # a yield. An async-for alone does not close it on that failure.
+        started = Event()
+        send_lock = Lock()
+        finished = False
+
+        async def send_serialized(message):
+            nonlocal finished
+            async with send_lock:
+                await send(message)
+                if message["type"] == "http.response.start":
+                    started.set()
+                elif not message.get("more_body", False):
+                    finished = True
+
+        async def heartbeat():
+            await started.wait()
+            while True:
+                await sleep(self.heartbeat_interval)
+                async with send_lock:
+                    if finished:
+                        return
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": b": keepalive\n\n",
+                            "more_body": True,
+                        }
+                    )
+
+        # Consume and close the generator in the original streaming task.
+        # Only the transport heartbeat runs in a sibling task. A send failure
+        # cancels the sibling/consumer, and the lock preserves frame ordering.
         async with _closing_execution(self.body_iterator):
-            await super().stream_response(send)
+            try:
+                async with create_task_group() as group:
+                    group.start_soon(heartbeat)
+                    try:
+                        await super().stream_response(send_serialized)
+                    finally:
+                        group.cancel_scope.cancel()
+            except BaseExceptionGroup as exc:
+                # Preserve Starlette's ASGI >= 2.4 disconnect handling.
+                if len(exc.exceptions) == 1 and isinstance(exc.exceptions[0], OSError):
+                    raise exc.exceptions[0] from None
+                raise
 
 
 class StatelessCompletionMessage(BaseModel):
