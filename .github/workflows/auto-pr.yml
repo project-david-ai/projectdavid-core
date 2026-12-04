@@ -20,6 +20,7 @@ concurrency:
 jobs:
   create-pr:
     name: Propose verified dev commit
+    environment: automation
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
@@ -60,7 +61,7 @@ jobs:
         uses: actions/create-github-app-token@v3
         with:
           app-id: 5843240
-          private-key: ${{ secrets.AUTO_PR_APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: projectdavid-core
           permission-contents: read
