@@ -167,7 +167,11 @@ def route_harness(drain, monkeypatch):
     mocks = {
         "sandbox.services.account_drain": drain,
         "sandbox.services.core_artifacts": SimpleNamespace(
-            admit_session=AsyncMock(), verify_pending_erasure=verify
+            admit_session=AsyncMock(),
+            admit_session_context=AsyncMock(
+                side_effect=AssertionError("Drain must not admit an execution")
+            ),
+            verify_pending_erasure=verify,
         ),
         "sandbox.services.code_execution_service": SimpleNamespace(
             StreamingCodeExecutionHandler=Mock()

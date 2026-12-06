@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import HTTPException
 from projectdavid_common.validation import StatusEnum
+from projectdavid_orm import Action, File, GeneratedArtifact, Message, Thread
 from sqlalchemy.engine import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -21,7 +22,18 @@ from src.api.entities_api.services.erasure_state import PENDING, erasures
 def reactivation_db(monkeypatch):
     engine = create_engine("sqlite:///:memory:")
     try:
-        for model in (User, ApiKey, Run):
+        # Terminal reconciliation queries durable artifact provenance, even
+        # when a quarantined account has no generated files.
+        for model in (
+            User,
+            ApiKey,
+            Thread,
+            Run,
+            Action,
+            File,
+            Message,
+            GeneratedArtifact,
+        ):
             model.__table__.create(engine)
         erasures.create(engine)
         factory = sessionmaker(engine)
@@ -89,6 +101,7 @@ def test_pending_account_can_reconcile_terminal_status(reactivation_db, status):
 
     with reactivation_db() as db:
         assert db.get(Run, "run_owner").status == StatusEnum(status)
+        assert db.query(Message).count() == 0
 
 
 def test_unrelated_account_can_enter_nonterminal_status(reactivation_db):

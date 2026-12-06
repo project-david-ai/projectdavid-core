@@ -133,6 +133,11 @@ class _PersistenceHarness(ConsumerToolHandlersMixin):
     def __init__(self):
         self._native_exec = _NativeExec()
         self.saved = []
+        self.artifact_bindings = []
+        self.function_call_state = False
+
+    def get_function_call_state(self):
+        return self.function_call_state
 
     def _save_assistant_message(
         self,
@@ -143,7 +148,9 @@ class _PersistenceHarness(ConsumerToolHandlersMixin):
         *,
         is_error,
         forced_status=None,
+        bind_generated_artifacts=False,
     ):
+        self.artifact_bindings.append(bind_generated_artifacts)
         self.saved.append(
             (
                 thread_id,
@@ -157,6 +164,7 @@ class _PersistenceHarness(ConsumerToolHandlersMixin):
 
 def test_assistant_persistence_does_not_implicitly_complete_run():
     harness = _PersistenceHarness()
+    harness.function_call_state = True
 
     asyncio.run(
         harness.finalize_conversation(
@@ -178,6 +186,7 @@ def test_assistant_persistence_does_not_implicitly_complete_run():
     ]
 
     assert harness._native_exec.statuses == []
+    assert harness.artifact_bindings == [False]
 
 
 def test_explicit_finalize_status_still_transitions():
@@ -193,6 +202,7 @@ def test_explicit_finalize_status_still_transitions():
         )
     )
 
+    assert harness.artifact_bindings == [True]
     assert harness._native_exec.statuses == [
         (
             "run_1",
