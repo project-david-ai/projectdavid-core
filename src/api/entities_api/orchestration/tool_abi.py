@@ -107,6 +107,17 @@ class ToolCallEnvelope:
 
 
 @dataclass(frozen=True)
+class ToolArtifact:
+    """Reference to a registered platform File, not an authorization grant."""
+
+    file_id: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.file_id, str) or not self.file_id.strip():
+            raise ValueError("Tool artifact requires a file_id")
+
+
+@dataclass(frozen=True)
 class ToolResultEnvelope:
     """Transport-neutral tool result with a legacy string projection."""
 
@@ -115,10 +126,16 @@ class ToolResultEnvelope:
     structured_content: Any = None
     content_blocks: tuple[Mapping[str, Any], ...] = field(default_factory=tuple)
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    artifacts: tuple[ToolArtifact, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str):
             raise TypeError("Tool result content must be a string")
+
+        artifacts = tuple(self.artifacts)
+        if not all(isinstance(artifact, ToolArtifact) for artifact in artifacts):
+            raise TypeError("Tool artifacts must be ToolArtifact references")
+        object.__setattr__(self, "artifacts", tuple(dict.fromkeys(artifacts)))
 
         normalized_blocks = []
         for block in self.content_blocks:
@@ -167,6 +184,7 @@ class ToolExecutor(Protocol):
 
 
 __all__ = [
+    "ToolArtifact",
     "ToolCallEnvelope",
     "ToolDefinition",
     "ToolExecutor",

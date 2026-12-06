@@ -1004,6 +1004,8 @@ class NativeExecutionService:
         assistant_id: str,
         sender_id: str,
         is_last_chunk: bool = True,
+        *,
+        run_id: Optional[str] = None,
     ) -> Any:
         return await run_tracked_sync(
             self.message_svc.save_assistant_message_chunk,
@@ -1013,6 +1015,7 @@ class NativeExecutionService:
             assistant_id,
             sender_id,
             is_last_chunk,
+            **({"run_id": run_id} if run_id is not None else {}),
         )
 
     # ------------------------------------------------------------------

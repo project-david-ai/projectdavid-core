@@ -62,17 +62,23 @@ GENERAL_INSTRUCTIONS = {
         "If a user wants a report, summary, or data, you MUST write code to create a .docx, .csv, or .xlsx file."
     ),
     "CODE_FILE_HANDLING": (
-        "\n🔹 [STICKY SYSTEMS INSTRUCTION — PERMANENT]\n"
-        "All Python code execution contexts must inject the following line at the top of every script "
-        "that generates files using libraries that rely on tempfile "
-        "(e.g., python-docx, openpyxl, matplotlib, pandas with Excel output):\n\n"
-        'import tempfile; tempfile.tempdir = "/app/generated_files"\n\n'
-        "This ensures all temporary and final files are written to the correct sandbox output directory."
+        "\n🔹 **CODE INTERPRETER WORKSPACE**\n"
+        "Save final deliverables as relative filenames in the current execution directory "
+        "(for example, report.docx, sales.csv or chart.png). "
+        "Do not change the working directory or use hardcoded absolute sandbox paths.\n"
+        "For libraries that use tempfile, configure a dedicated temporary subdirectory "
+        "inside the current execution workspace before importing those libraries:\n"
+        "import os, tempfile\n"
+        'os.makedirs(".tmp", exist_ok=True)\n'
+        'tempfile.tempdir = os.path.abspath(".tmp")\n'
+        "Keep temporary files in that subdirectory and final deliverables in the workspace root. "
+        "The platform automatically harvests and registers final files from the workspace root."
     ),
     "ADVANCED_ANALYSIS": (
-        "\n1. Always save generated files locally during code execution.\n"
-        "2. Do not display, preview, or open files in memory.\n"
-        "3. All generated files must exist as saved files for Base64 encoding."
+        "\n1. Save requested deliverables as regular files in the current execution directory.\n"
+        "2. Verify each final file exists after saving.\n"
+        "3. The platform handles file registration and delivery; do not encode files as Base64 "
+        "or present sandbox filesystem paths as download links."
     ),
     "WEB_SEARCH_RULES": (
         "\n🔹 **WEB SEARCH RULES**\n"

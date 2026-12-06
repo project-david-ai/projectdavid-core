@@ -17,13 +17,14 @@ load_dotenv()
 
 
 class StreamingCodeExecutionHandler:
-    def __init__(self, owner_id: str):
+    def __init__(self, owner_id: str, *, framed_stdout: bool = False):
         self.logging_utility = LoggingUtility()
         self.active_processes = {}
 
         # ───────────────────────── DIRS ──────────────────────────
         self.root_dir = os.getcwd()
         self.owner_id = owner_id
+        self.framed_stdout = framed_stdout
         self.generated_files_dir = create_workspace(
             os.path.join(self.root_dir, "account_executions"), owner_id
         )
@@ -212,7 +213,12 @@ class StreamingCodeExecutionHandler:
                 if not line:
                     break
                 # Stream logs back to client
-                await websocket.send_text(line.decode(errors="replace"))
+                content = line.decode(errors="replace")
+                if self.framed_stdout:
+                    await websocket.send_json({"type": "stdout", "content": content})
+                else:
+                    # Preserve the existing protocol for standalone legacy clients.
+                    await websocket.send_text(content)
 
             await websocket.send_json(
                 {

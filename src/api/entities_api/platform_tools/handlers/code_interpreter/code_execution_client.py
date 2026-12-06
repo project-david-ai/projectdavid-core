@@ -12,6 +12,7 @@ from websockets.legacy.protocol import WebSocketCommonProtocol
 
 load_dotenv()
 logging_utility = LoggingUtility()
+CODE_EXECUTION_SUBPROTOCOL = "projectdavid.code.v2"
 
 
 @dataclass
@@ -71,9 +72,18 @@ class CodeExecutionClient:
             )
 
             self._connection = await asyncio.wait_for(
-                websockets.connect(auth_url, ping_interval=None),
+                websockets.connect(
+                    auth_url,
+                    ping_interval=None,
+                    subprotocols=[CODE_EXECUTION_SUBPROTOCOL],
+                ),
                 timeout=self.config.timeout,
             )
+            if self._connection.subprotocol != CODE_EXECUTION_SUBPROTOCOL:
+                await self.close()
+                raise CodeExecutionClientError(
+                    "Sandbox did not negotiate the framed execution protocol."
+                )
             logging_utility.info("Successfully connected to WebSocket endpoint.")
         except asyncio.TimeoutError as e:
             logging_utility.error("Connection to %s timed out", self.config.endpoint)
@@ -108,48 +118,53 @@ class CodeExecutionClient:
 
             while True:
                 message = await self._connection.recv()
-                if not message:
-                    continue
+                # v2 separates server control messages from untrusted process stdout.
                 try:
                     data = json.loads(message)
-                    # ... [Rest of your existing processing logic remains exactly the same] ...
-                    if isinstance(data, dict):
-                        if "error" in data:
-                            logging_utility.error("Execution Error: %s", data["error"])
-                            # If it's a security error from inside the logic
-                            if "Security" in data["error"]:
-                                raise ExecutionSecurityViolation(data["error"])
-                            yield json.dumps(
-                                {"type": "error", "content": data["error"]}
-                            )
-                        elif "status" in data and "uploaded_files" in data:
-                            yield json.dumps(
-                                {
-                                    "type": "status",
-                                    "content": data["status"],
-                                    "execution_id": data.get("execution_id"),
-                                    "uploaded_files": data.get("uploaded_files", []),
-                                }
-                            )
-                            break
-                        elif "status" in data:
-                            yield json.dumps(
-                                {"type": "status", "content": data["status"]}
-                            )
-                        elif "output" in data:
-                            yield json.dumps(
-                                {"type": "output", "content": data["output"]}
-                            )
-                        else:
-                            yield json.dumps(
-                                {"type": "hot_code_output", "content": str(data)}
-                            )
-                    else:
-                        yield json.dumps(
-                            {"type": "hot_code_output", "content": str(data)}
+                except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+                    raise CodeExecutionClientError("Invalid sandbox frame") from exc
+                if not isinstance(data, dict):
+                    raise CodeExecutionClientError("Invalid sandbox frame")
+
+                if data.get("type") == "stdout":
+                    content = data.get("content")
+                    if not isinstance(content, str):
+                        raise CodeExecutionClientError("Invalid sandbox stdout frame")
+                    yield json.dumps({"type": "hot_code_output", "content": content})
+                elif "error" in data:
+                    error = data["error"]
+                    if not isinstance(error, str):
+                        raise CodeExecutionClientError("Invalid sandbox error frame")
+                    logging_utility.error("Execution Error: %s", error)
+                    if "Security" in error:
+                        raise ExecutionSecurityViolation(error)
+                    yield json.dumps({"type": "error", "content": error})
+                elif data.get("status") == "complete":
+                    uploaded_files = data.get("uploaded_files")
+                    if not isinstance(uploaded_files, list) or not all(
+                        isinstance(item, dict)
+                        and isinstance(item.get("id"), str)
+                        and bool(item["id"])
+                        and isinstance(item.get("filename"), str)
+                        and bool(item["filename"])
+                        for item in uploaded_files
+                    ):
+                        raise CodeExecutionClientError(
+                            "Invalid sandbox artifact manifest"
                         )
-                except json.JSONDecodeError:
-                    yield json.dumps({"type": "hot_code_output", "content": message})
+                    yield json.dumps(
+                        {
+                            "type": "status",
+                            "content": "complete",
+                            "execution_id": data.get("execution_id"),
+                            "uploaded_files": uploaded_files,
+                        }
+                    )
+                    break
+                elif isinstance(data.get("status"), str):
+                    yield json.dumps({"type": "status", "content": data["status"]})
+                else:
+                    raise CodeExecutionClientError("Unexpected sandbox frame")
 
         except websockets.exceptions.ConnectionClosed:
             logging_utility.error("WebSocket connection closed unexpectedly.")

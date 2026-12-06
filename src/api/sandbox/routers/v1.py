@@ -26,6 +26,7 @@ load_dotenv()
 logging_utility = LoggingUtility()
 v1_router = APIRouter()
 room_manager = RoomManager()
+CODE_EXECUTION_SUBPROTOCOL = "projectdavid.code.v2"
 
 
 async def validate_token(
@@ -50,7 +51,13 @@ async def websocket_execute(
     Handles code execution via WebSocket.
     Secured via JWT Query parameter.
     """
-    await websocket.accept()
+    framed_stdout = CODE_EXECUTION_SUBPROTOCOL in websocket.scope.get(
+        "subprotocols", []
+    )
+    if framed_stdout:
+        await websocket.accept(subprotocol=CODE_EXECUTION_SUBPROTOCOL)
+    else:
+        await websocket.accept()
 
     # 1. Security Check
     user_id = await validate_token(websocket, token)
@@ -71,7 +78,9 @@ async def websocket_execute(
 
         # 2. Execute with Trusted Identity
         # We ignore 'user_id' in parsed_data and use the one from the JWT
-        handler = StreamingCodeExecutionHandler(owner_id=user_id)
+        handler = StreamingCodeExecutionHandler(
+            owner_id=user_id, **({"framed_stdout": True} if framed_stdout else {})
+        )
         await handler.execute_code_streaming(
             websocket=websocket,
             code=parsed_data["code"],

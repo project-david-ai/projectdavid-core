@@ -745,6 +745,7 @@ class ConsumerToolHandlersMixin:
             assistant_id=assistant_id,
             sender_id=assistant_id,
             is_last_chunk=True,
+            run_id=run_id,
             **({"web_media_run_id": web_media_run_id} if web_media_run_id else {}),
         )
 

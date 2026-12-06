@@ -21,7 +21,7 @@ logging_utility = LoggingUtility()
 
 class MessageService:
     def __init__(self):
-        self.message_chunks: Dict[str, List[str]] = {}
+        self.message_chunks: Dict[str | tuple[str, str], List[str]] = {}
         logging_utility.info(f"Initialized MessageService. Source: {__file__}")
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -566,19 +566,41 @@ class MessageService:
         *,
         user_id: Optional[str] = None,
         web_media_run_id: Optional[str] = None,
+        run_id: Optional[str] = None,
     ) -> Optional[validator.MessageRead]:
         with SessionLocal() as db:
             if user_id is not None:
                 self._assert_thread_owner(db, thread_id, user_id)
 
-            if thread_id not in self.message_chunks:
-                self.message_chunks[thread_id] = []
-            self.message_chunks[thread_id].append(content)
+            if run_id is not None:
+                if user_id is not None or role != "assistant":
+                    raise ValueError(
+                        "Run correlation is internal assistant output only"
+                    )
+                run = db.get(Run, run_id)
+                thread = db.get(Thread, thread_id)
+                if (
+                    run is None
+                    or thread is None
+                    or not run.user_id
+                    or run.thread_id != thread_id
+                    or run.assistant_id != assistant_id
+                    or run.user_id != thread.owner_id
+                ):
+                    raise ValueError("Assistant output does not match its Run")
+                if web_media_run_id is not None and web_media_run_id != run_id:
+                    raise ValueError(
+                        "Web media Run does not match assistant output Run"
+                    )
+
+            # Keep concurrent internal Runs from sharing a thread-only buffer.
+            buffer_key = (thread_id, run_id) if run_id is not None else thread_id
+            self.message_chunks.setdefault(buffer_key, []).append(content)
 
             if not is_last_chunk:
                 return None
 
-            complete_message = "".join(self.message_chunks.pop(thread_id, []))
+            complete_message = "".join(self.message_chunks.pop(buffer_key, []))
             metadata = {}
             if web_media_run_id is not None:
                 if user_id is not None or role != "assistant":
@@ -598,6 +620,7 @@ class MessageService:
                 meta_data=metadata,
                 object="message",
                 role=role,
+                run_id=run_id,
                 thread_id=thread_id,
                 sender_id=sender_id,
             )

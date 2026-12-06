@@ -158,7 +158,7 @@ class CodeInterpreterMixin:
             def safe_next(it):
                 try:
                     return next(it)
-                except (StopIteration, Exception):
+                except StopIteration:
                     return None
 
             while True:
@@ -252,6 +252,7 @@ class CodeInterpreterMixin:
         except Exception as stream_err:
             execution_had_error = True
             LOG.error(f"CodeInterpreter ▸ Stream error: {stream_err}")
+            hot_code_buffer.append("[Code Exec Error] Sandbox stream interrupted.")
             yield self._code_status(
                 "Sandbox stream interrupted — attempting recovery...",
                 "error",
