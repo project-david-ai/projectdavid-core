@@ -5,6 +5,7 @@ import mimetypes
 import os
 import stat
 import tempfile
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -33,20 +34,41 @@ def create_workspace(base_dir: str, owner_id: str) -> str:
     return tempfile.mkdtemp(prefix="execution-", dir=account_dir)
 
 
-async def admit_session(token: str, *, mode: str, room=None, role="executor") -> str:
+@dataclass(frozen=True)
+class SandboxAdmission:
+    owner_id: str
+    artifact_upload_token: str | None = field(default=None, repr=False)
+
+
+async def admit_session_context(
+    token: str, *, mode: str, room=None, role="executor"
+) -> SandboxAdmission:
     async with _connection() as client:
         response = await client.post(
             "/v1/internal/sandbox/admission",
             json={"token": token, "mode": mode, "room": room, "role": role},
         )
         response.raise_for_status()
-        owner = response.json()["owner_id"]
+        result = response.json()
+        owner = result["owner_id"]
         if not isinstance(owner, str) or not owner:
             raise RuntimeError("Sandbox admission did not return an owner.")
-        return owner
+        upload_token = result.get("artifact_upload_token")
+        if "artifact_upload_token" in result and (
+            mode != "execute" or not isinstance(upload_token, str) or not upload_token
+        ):
+            raise RuntimeError("Invalid execution artifact capability.")
+        return SandboxAdmission(owner, upload_token)
 
 
-async def upload_artifact(owner_id: str, filename: str, path: str) -> dict:
+async def admit_session(token: str, *, mode: str, room=None, role="executor") -> str:
+    admission = await admit_session_context(token, mode=mode, room=room, role=role)
+    return admission.owner_id
+
+
+async def upload_artifact(
+    owner_id: str, filename: str, path: str, *, upload_token: str | None = None
+) -> dict:
     if not owner_id:
         raise RuntimeError("Sandbox artifact owner is required.")
     # Avoid following an artifact symlink outside the execution directory.
@@ -57,9 +79,16 @@ async def upload_artifact(owner_id: str, filename: str, path: str) -> dict:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("Sandbox artifact is not a regular file.")
         async with _connection() as client:
+            endpoint = "/v1/internal/sandbox/artifacts"
+            data = {"owner_id": owner_id}
+            if upload_token is not None:
+                if not isinstance(upload_token, str) or not upload_token:
+                    raise ValueError("Invalid execution artifact capability.")
+                endpoint = "/v1/internal/sandbox/execution-artifacts"
+                data = {"upload_token": upload_token}
             response = await client.post(
-                "/v1/internal/sandbox/artifacts",
-                data={"owner_id": owner_id},
+                endpoint,
+                data=data,
                 files={
                     "file": (
                         filename,

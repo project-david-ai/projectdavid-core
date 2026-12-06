@@ -17,7 +17,13 @@ load_dotenv()
 
 
 class StreamingCodeExecutionHandler:
-    def __init__(self, owner_id: str, *, framed_stdout: bool = False):
+    def __init__(
+        self,
+        owner_id: str,
+        *,
+        framed_stdout: bool = False,
+        artifact_upload_token: str | None = None,
+    ):
         self.logging_utility = LoggingUtility()
         self.active_processes = {}
 
@@ -25,6 +31,8 @@ class StreamingCodeExecutionHandler:
         self.root_dir = os.getcwd()
         self.owner_id = owner_id
         self.framed_stdout = framed_stdout
+        self.artifact_upload_token = artifact_upload_token
+        self.artifact_upload_failed = False
         self.generated_files_dir = create_workspace(
             os.path.join(self.root_dir, "account_executions"), owner_id
         )
@@ -160,12 +168,37 @@ class StreamingCodeExecutionHandler:
                 ]
             )
 
+            # Generated Python must not inherit the Sandbox service credentials.
+            child_env = {
+                key: value
+                for key, value in os.environ.items()
+                if key
+                in {
+                    "PATH",
+                    "HOME",
+                    "USER",
+                    "LOGNAME",
+                    "LANG",
+                    "PYTHONPATH",
+                    "MPLCONFIGDIR",
+                    "LD_LIBRARY_PATH",
+                    "SYSTEMROOT",
+                    "WINDIR",
+                    "TEMP",
+                    "TMP",
+                    "TMPDIR",
+                    "VIRTUAL_ENV",
+                    "CONDA_PREFIX",
+                }
+                or key.startswith("LC_")
+            }
             # Execution
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=self.generated_files_dir,  # Ensures files save to the right place
+                env=child_env,
             )
 
             self.active_processes[execution_id] = proc
@@ -173,6 +206,12 @@ class StreamingCodeExecutionHandler:
 
             # Upload files
             uploaded_files = await self._upload_generated_files(user_id=user_id)
+            if self.artifact_upload_failed:
+                await websocket.send_json(
+                    {
+                        "error": "One or more generated artifacts could not be registered."
+                    }
+                )
 
             await websocket.send_json(
                 {
@@ -254,8 +293,17 @@ class StreamingCodeExecutionHandler:
             if os.path.islink(file_path) or not os.path.isfile(file_path):
                 return None
             try:
+                if self.artifact_upload_token is not None:
+                    return await upload_artifact(
+                        user_id,
+                        filename,
+                        file_path,
+                        upload_token=self.artifact_upload_token,
+                    )
                 return await upload_artifact(user_id, filename, file_path)
             except Exception:
+                if self.artifact_upload_token is not None:
+                    self.artifact_upload_failed = True
                 self.logging_utility.warning(
                     "Sandbox artifact upload failed: %s", filename
                 )

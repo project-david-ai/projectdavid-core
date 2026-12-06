@@ -15,7 +15,11 @@ from fastapi import (
 from pydantic import BaseModel
 from sandbox.services.account_drain import DrainBlocked, activity, drain_account
 from sandbox.services.code_execution_service import StreamingCodeExecutionHandler
-from sandbox.services.core_artifacts import admit_session, verify_pending_erasure
+from sandbox.services.core_artifacts import (
+    admit_session,
+    admit_session_context,
+    verify_pending_erasure,
+)
 from sandbox.services.logging_service import LoggingUtility
 from sandbox.services.room_manager import RoomManager
 from sandbox.services.shell_session import PersistentShellSession
@@ -60,9 +64,13 @@ async def websocket_execute(
         await websocket.accept()
 
     # 1. Security Check
-    user_id = await validate_token(websocket, token)
-    if not user_id:
-        return  # Connection closed inside validate_token
+    try:
+        admission = await admit_session_context(token, mode="execute")
+    except Exception:
+        logging_utility.warning("Sandbox execution admission rejected or unavailable")
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+    user_id = admission.owner_id
 
     logging_utility.info(f"Execution connection established for User: {user_id}")
 
@@ -78,9 +86,13 @@ async def websocket_execute(
 
         # 2. Execute with Trusted Identity
         # We ignore 'user_id' in parsed_data and use the one from the JWT
-        handler = StreamingCodeExecutionHandler(
-            owner_id=user_id, **({"framed_stdout": True} if framed_stdout else {})
-        )
+        options = {"framed_stdout": True} if framed_stdout else {}
+        if admission.artifact_upload_token is not None:
+            if not framed_stdout:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            options["artifact_upload_token"] = admission.artifact_upload_token
+        handler = StreamingCodeExecutionHandler(owner_id=user_id, **options)
         await handler.execute_code_streaming(
             websocket=websocket,
             code=parsed_data["code"],

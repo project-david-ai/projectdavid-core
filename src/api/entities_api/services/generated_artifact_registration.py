@@ -4,12 +4,14 @@ import hashlib
 import os
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import BinaryIO
 
 import jwt
 from fastapi import HTTPException
 from projectdavid_orm import Action, File, GeneratedArtifact, Run
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 UPLOAD_AUDIENCE = "projectdavid:sandbox-artifact-upload"
@@ -179,3 +181,32 @@ def register_execution_artifact(
     finally:
         # FileService also closes its input; close is idempotent.
         upload.file.close()
+
+
+def read_registered_execution_artifact(
+    db: Session, *, run_id: str, action_id: str, file_id: str
+) -> File:
+    """Only a committed, owned artifact of this exact action may be delivered."""
+    file_record = (
+        db.query(File)
+        .join(GeneratedArtifact, GeneratedArtifact.file_id == File.id)
+        .join(Action, Action.id == GeneratedArtifact.action_id)
+        .join(Run, Run.id == Action.run_id)
+        .filter(
+            File.id == file_id,
+            Action.id == action_id,
+            Action.tool_name == "code_interpreter",
+            Run.id == run_id,
+            Run.user_id == File.user_id,
+            Run.cancelled_at.is_(None),
+            File.deleted_at.is_(None),
+            or_(
+                File.expires_at.is_(None),
+                File.expires_at > datetime.now(timezone.utc).replace(tzinfo=None),
+            ),
+        )
+        .one_or_none()
+    )
+    if file_record is None:
+        _deny()
+    return file_record
