@@ -1,11 +1,90 @@
 """Bind generated files to assistant replies; project them on public reads only."""
 
 import json
+import time
 from datetime import datetime, timezone
 
+from projectdavid_common import UtilsInterface
 from projectdavid_orm import Action, File, GeneratedArtifact, Message, Run, Thread
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
+
+RECOVERY_METADATA_KEY = "generated_artifact_recovery"
+
+
+def is_artifact_recovery_message(message: Message) -> bool:
+    """History-only carrier, never an assistant utterance for model context."""
+    metadata = getattr(message, "meta_data", None)
+    return bool(
+        getattr(message, "run_id", None)
+        and message.role == "assistant"
+        and isinstance(metadata, dict)
+        and metadata.get(RECOVERY_METADATA_KEY) is True
+    )
+
+
+def recover_terminal_generated_artifacts(db: Session, run: Run) -> None:
+    """Stage a history-only carrier for still-unbound, available artifacts.
+
+    Caller holds the Run row lock and owns the terminal transition transaction.
+    Registration uses the same lock. Repeated transitions find no pending rows;
+    a resumed execution epoch can produce a new carrier for its new artifacts.
+    Do not mutate status, commit, cache, sign URLs, or reassign bound artifacts.
+    """
+    if (
+        str(getattr(run.status, "value", run.status))
+        not in {"completed", "failed", "cancelled", "expired"}
+        or not run.user_id
+    ):
+        return
+
+    # Current locking read: a transaction may already have a consistent-read
+    # snapshot from before an upload committed while we waited for the Run lock.
+    with db.no_autoflush:
+        pending = (
+            db.query(GeneratedArtifact)
+            .join(Action, Action.id == GeneratedArtifact.action_id)
+            .join(File, File.id == GeneratedArtifact.file_id)
+            .filter(
+                Action.run_id == run.id,
+                Action.tool_name == "code_interpreter",
+                File.user_id == run.user_id,
+                File.deleted_at.is_(None),
+                or_(
+                    File.expires_at.is_(None),
+                    File.expires_at > datetime.now(timezone.utc).replace(tzinfo=None),
+                ),
+                GeneratedArtifact.message_id.is_(None),
+            )
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        if not pending:
+            return
+        thread = db.get(Thread, run.thread_id)
+        if thread is None or thread.owner_id != run.user_id:
+            return
+
+    now = int(time.time())
+    message = Message(
+        id=UtilsInterface.IdentifierService.generate_message_id(),
+        assistant_id=run.assistant_id,
+        sender_id=run.assistant_id,
+        thread_id=run.thread_id,
+        run_id=run.id,
+        role="assistant",
+        object="message",
+        content="Generated files.",
+        attachments=[],
+        meta_data={RECOVERY_METADATA_KEY: True},
+        created_at=now,
+        completed_at=now,
+    )
+    db.add(message)
+    db.flush()
+    for artifact in pending:
+        artifact.message_id = message.id
 
 
 def is_conversational_reply(message: Message) -> bool:

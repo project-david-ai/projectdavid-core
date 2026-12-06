@@ -431,6 +431,19 @@ class RunService:
             run.last_error = None
             run.incomplete_details = None
 
+    @staticmethod
+    def _transition_with_artifact_recovery(
+        db: Session, run: Run, status: StatusEnum
+    ) -> None:
+        """Caller owns the Run row lock and commits both lifecycle and history."""
+        RunService._apply_status_transition(run, status)
+        if status in TERMINAL_RUN_STATUSES:
+            from src.api.entities_api.services.generated_artifact_history import (
+                recover_terminal_generated_artifacts,
+            )
+
+            recover_terminal_generated_artifacts(db, run)
+
     def update_run_status(self, run_id: str, new_status: str) -> validator.Run:
         """Canonical Run execution-epoch status transition writer.
 
@@ -486,7 +499,7 @@ class RunService:
                 raise HTTPException(409, "Cancelled Run cannot transition")
 
             # Terminal reconciliation remains available during quarantine.
-            self._apply_status_transition(run, status)
+            self._transition_with_artifact_recovery(db, run, status)
 
             db.commit()
             db.refresh(run)
@@ -630,7 +643,15 @@ class RunService:
 
     def cancel_run(self, run_id: str, *, user_id: str) -> validator.Run:
         with SessionLocal() as db:
-            run = self._get_run_or_404(run_id, db)
+            run = (
+                db.query(Run)
+                .filter(Run.id == run_id)
+                .populate_existing()
+                .with_for_update()
+                .one_or_none()
+            )
+            if run is None:
+                raise HTTPException(status_code=404, detail="Run not found")
 
             # ── Ownership check ──────────────────────────────────────────────
             self._assert_owner(run, user_id)
@@ -638,10 +659,7 @@ class RunService:
             if run.status in TERMINAL_RUN_STATUSES:
                 raise HTTPException(status_code=400, detail="Run is already finished")
 
-            self._apply_status_transition(
-                run,
-                StatusEnum.cancelled,
-            )
+            self._transition_with_artifact_recovery(db, run, StatusEnum.cancelled)
 
             db.commit()
             db.refresh(run)

@@ -596,7 +596,10 @@ class NativeExecutionService:
                     )
                 for rid in sorted(ids):
                     run = db.execute(
-                        select(Run).where(Run.id == rid).with_for_update()
+                        select(Run)
+                        .where(Run.id == rid)
+                        .execution_options(populate_existing=True)
+                        .with_for_update()
                     ).scalar_one()
                     if run.user_id != origin.user_id:
                         raise RuntimeError("Execution ownership mismatch")
@@ -606,7 +609,9 @@ class NativeExecutionService:
                         "cancelled",
                         "expired",
                     }:
-                        self.run_svc._apply_status_transition(run, StatusEnum.cancelled)
+                        self.run_svc._transition_with_artifact_recovery(
+                            db, run, StatusEnum.cancelled
+                        )
 
         await run_tracked_sync(cancel)
 

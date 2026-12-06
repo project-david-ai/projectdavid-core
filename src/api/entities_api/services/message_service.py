@@ -222,9 +222,15 @@ class MessageService:
             → LLM PATH — called at LLM consumption time only
             → db and authoritative thread owner must be provided
         """
+        from src.api.entities_api.services.generated_artifact_history import (
+            is_artifact_recovery_message,
+        )
+
         formatted_messages: List[Dict[str, Any]] = []
 
         for db_message in messages:
+            if is_artifact_recovery_message(db_message):
+                continue
             role = db_message.role
 
             if role == "tool":
@@ -448,6 +454,10 @@ class MessageService:
     def _reject_reserved_metadata(message: validator.MessageCreate) -> None:
         if "web_media" in (message.meta_data or {}):
             raise HTTPException(status_code=422, detail="Reserved web_media metadata")
+        if "generated_artifact_recovery" in (message.meta_data or {}):
+            raise HTTPException(
+                status_code=422, detail="Reserved generated_artifact_recovery metadata"
+            )
 
     def create_message(
         self,
