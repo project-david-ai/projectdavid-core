@@ -39,6 +39,32 @@ class MessageService:
             db_msg.meta_data = {}
         return db_msg
 
+    def _project_message_reads(self, db, messages, thread_id, user_id):
+        """Public history only: do not put generated attachments in the LLM cache."""
+        from src.api.entities_api.services.generated_artifact_history import (
+            project_generated_attachments,
+        )
+
+        reads = [
+            validator.MessageRead.model_validate(self._prepare_for_read(message))
+            for message in messages
+        ]
+        projected = project_generated_attachments(
+            db, messages, thread_id=thread_id, owner_id=user_id
+        )
+        for index, read in enumerate(reads):
+            artifacts = projected.get(read.id)
+            if not artifacts:
+                continue
+            ids = {artifact["file_id"] for artifact in artifacts}
+            attachments = [
+                item for item in read.attachments if item.get("file_id") not in ids
+            ]
+            reads[index] = read.model_copy(
+                update={"attachments": attachments + artifacts}
+            )
+        return reads
+
     def _assert_thread_owner(self, db: Any, thread_id: str, user_id: str) -> "Thread":
         db_thread = db.query(Thread).filter(Thread.id == thread_id).first()
         if not db_thread:
@@ -475,9 +501,9 @@ class MessageService:
     def retrieve_message(self, message_id: str, user_id: str) -> validator.MessageRead:
         with SessionLocal() as db:
             db_message = self._assert_message_owner(db, message_id, user_id)
-            return validator.MessageRead.model_validate(
-                self._prepare_for_read(db_message)
-            )
+            return self._project_message_reads(
+                db, [db_message], db_message.thread_id, user_id
+            )[0]
 
     def list_messages(
         self,
@@ -495,10 +521,7 @@ class MessageService:
                 else query.order_by(Message.sequence_no.desc())
             )
             db_messages = query.limit(limit).all()
-            messages = [
-                validator.MessageRead.model_validate(self._prepare_for_read(m))
-                for m in db_messages
-            ]
+            messages = self._project_message_reads(db, db_messages, thread_id, user_id)
             return validator.MessagesList(
                 data=messages,
                 first_id=messages[0].id if messages else None,
@@ -567,7 +590,14 @@ class MessageService:
         user_id: Optional[str] = None,
         web_media_run_id: Optional[str] = None,
         run_id: Optional[str] = None,
+        bind_generated_artifacts: bool = False,
     ) -> Optional[validator.MessageRead]:
+        if bind_generated_artifacts and (
+            not run_id or user_id is not None or role != "assistant"
+        ):
+            raise ValueError(
+                "Generated artifact binding is internal assistant output only"
+            )
         with SessionLocal() as db:
             if user_id is not None:
                 self._assert_thread_owner(db, thread_id, user_id)
@@ -625,7 +655,14 @@ class MessageService:
                 sender_id=sender_id,
             )
             try:
-                db.add(db_message)
+                if bind_generated_artifacts:
+                    from src.api.entities_api.services.generated_artifact_history import (
+                        bind_pending_generated_artifacts,
+                    )
+
+                    bind_pending_generated_artifacts(db, db_message)
+                else:
+                    db.add(db_message)
                 db.commit()
                 db.refresh(db_message)
             except Exception:

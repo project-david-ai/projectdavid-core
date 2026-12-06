@@ -679,6 +679,10 @@ class ConsumerToolHandlersMixin:
             and selected_media_ids(assistant_reply)
             and not self.get_function_call_state()
         )
+        bind_artifacts = bool(
+            not getattr(self, "get_function_call_state", lambda: None)()
+            and not getattr(self, "_research_output_role", None)
+        )
         message = await run_tracked_sync(
             self._save_assistant_message,
             thread_id,
@@ -686,6 +690,7 @@ class ConsumerToolHandlersMixin:
             run_id,
             assistant_reply,
             is_error=False,
+            **({"bind_generated_artifacts": True} if bind_artifacts else {}),
             **({"web_media_run_id": run_id} if select_media else {}),
         )
         if select_media and message is not None:
@@ -715,6 +720,7 @@ class ConsumerToolHandlersMixin:
                 run_id,
                 assistant_reply or "An unexpected terminal error occurred.",
                 is_error=True,
+                bind_generated_artifacts=True,
             )
 
             await self._native_exec.update_run_status(
@@ -737,6 +743,7 @@ class ConsumerToolHandlersMixin:
         is_error: bool,
         forced_status: Optional[str] = None,
         web_media_run_id: Optional[str] = None,
+        bind_generated_artifacts: bool = False,
     ) -> Any:
         message = self._native_exec.message_svc.save_assistant_message_chunk(
             thread_id=thread_id,
@@ -746,6 +753,7 @@ class ConsumerToolHandlersMixin:
             sender_id=assistant_id,
             is_last_chunk=True,
             run_id=run_id,
+            **({"bind_generated_artifacts": True} if bind_generated_artifacts else {}),
             **({"web_media_run_id": web_media_run_id} if web_media_run_id else {}),
         )
 
