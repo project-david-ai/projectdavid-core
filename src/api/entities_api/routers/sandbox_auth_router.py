@@ -12,6 +12,11 @@ from src.api.entities_api.dependencies import get_api_key, get_db
 from src.api.entities_api.models.models import ApiKey as ApiKeyModel
 from src.api.entities_api.models.models import Run, Thread, User
 from src.api.entities_api.services.erasure_state import PENDING, erasure_state
+from src.api.entities_api.services.generated_artifact_registration import (
+    ArtifactExecution,
+    mint_artifact_upload_token,
+    validate_artifact_execution,
+)
 from src.api.entities_api.services.logging_service import LoggingUtility
 from src.api.entities_api.services.request_activity import track_authenticated_request
 from src.api.entities_api.utilities.mint_computer_ticket import mint_computer_ticket
@@ -108,8 +113,7 @@ def _deny_sandbox():
     raise HTTPException(status_code=403, detail="Sandbox access denied.")
 
 
-def _resolve_sandbox_owner(db: Session, request: SandboxAdmissionRequest) -> str:
-    """Resolve only signed identities; never trust an owner from socket data."""
+def _decode_admission_claims(request: SandboxAdmissionRequest) -> dict:
     secret = os.getenv("SANDBOX_AUTH_SECRET")
     if not secret:
         raise HTTPException(
@@ -124,6 +128,15 @@ def _resolve_sandbox_owner(db: Session, request: SandboxAdmissionRequest) -> str
         )
     except jwt.InvalidTokenError:
         _deny_sandbox()
+    return claims
+
+
+def _resolve_sandbox_owner(
+    db: Session, request: SandboxAdmissionRequest, *, claims: dict | None = None
+) -> str:
+    """Resolve only signed identities; never trust an owner from socket data."""
+    if claims is None:
+        claims = _decode_admission_claims(request)
     subject = claims.get("sub")
     if not isinstance(subject, str) or not subject:
         _deny_sandbox()
@@ -190,7 +203,8 @@ def admit_sandbox_session(
     admin = db.get(User, auth_key.user_id)
     if admin is None or not admin.is_admin:
         _deny_sandbox()
-    owner = _resolve_sandbox_owner(db, request)
+    claims = _decode_admission_claims(request)
+    owner = _resolve_sandbox_owner(db, request, claims=claims)
     track_authenticated_request(owner)
     with SessionLocal() as admission_db:
         if (
@@ -198,7 +212,25 @@ def admit_sandbox_session(
             or admission_db.get(User, owner) is None
         ):
             _deny_sandbox()
-    return {"owner_id": owner}
+    response = {"owner_id": owner}
+    # Only a signed Core run token can opt into execution provenance.
+    # Legacy standalone and computer admissions retain their existing response.
+    if "action_id" in claims:
+        action_id = claims["action_id"]
+        subject = claims["sub"]
+        if (
+            request.mode != "execute"
+            or claims.get("type") is not None
+            or not subject.startswith("run_")
+            or not isinstance(action_id, str)
+            or not action_id
+            or len(action_id) > 64
+        ):
+            _deny_sandbox()
+        execution = ArtifactExecution(owner, subject.removeprefix("run_"), action_id)
+        validate_artifact_execution(db, execution)
+        response["artifact_upload_token"] = mint_artifact_upload_token(execution)
+    return response
 
 
 class SandboxErasureRequest(BaseModel):

@@ -28,6 +28,10 @@ from src.api.entities_api.models.models import File as FileModel
 from src.api.entities_api.models.models import User
 from src.api.entities_api.services.erasure_state import erasure_state
 from src.api.entities_api.services.file_service import FileService
+from src.api.entities_api.services.generated_artifact_registration import (
+    decode_artifact_upload_token,
+    register_execution_artifact,
+)
 from src.api.entities_api.services.ingestion.source_deletion import (
     delete_source,
     remove_samba_replicas,
@@ -181,6 +185,39 @@ def upload_sandbox_artifact(
     return {
         "id": result.id,
         "filename": result.filename,
+        "url": _build_signed_url(result.id, 600, True),
+    }
+
+
+@router.post(
+    "/internal/sandbox/execution-artifacts", status_code=201, include_in_schema=False
+)
+def upload_execution_artifact(
+    upload_token: str = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    auth_key: ApiKeyModel = Depends(get_api_key),
+):
+    """Register a generated file using only Core-issued execution provenance."""
+    admin = db.get(User, auth_key.user_id)
+    if admin is None or not admin.is_admin:
+        raise HTTPException(403, "Admin privileges required.")
+    execution = decode_artifact_upload_token(upload_token)
+    track_authenticated_request(execution.owner_id)
+    with SessionLocal() as admission_db:
+        if (
+            erasure_state(admission_db, execution.owner_id) is not None
+            or admission_db.get(User, execution.owner_id) is None
+        ):
+            raise HTTPException(403, "Sandbox access denied.")
+    if not os.getenv("SIGNED_URL_SECRET") or not os.getenv("DOWNLOAD_BASE_URL"):
+        raise HTTPException(503, "Download signing unavailable.")
+    created = register_execution_artifact(db, FileService(db), execution, file)
+    result = FileResponse.model_validate(created)
+    return {
+        "id": result.id,
+        "filename": result.filename,
+        "mime_type": created.mime_type,
         "url": _build_signed_url(result.id, 600, True),
     }
 
