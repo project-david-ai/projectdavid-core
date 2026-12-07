@@ -356,9 +356,9 @@ def _decode_cursor(after):
         if not isinstance(value, list) or len(value) != 2:
             raise ValueError
         timestamp, attempt_id = value
-        if (
-            type(timestamp) is not int or not 0 <= timestamp <= _MAX_TIMESTAMP
-        ):  # noqa: E721
+        if type(timestamp) is not int:  # noqa: E721
+            raise ValueError
+        if not 0 <= timestamp <= _MAX_TIMESTAMP:
             raise ValueError
         if (
             not isinstance(attempt_id, str)
