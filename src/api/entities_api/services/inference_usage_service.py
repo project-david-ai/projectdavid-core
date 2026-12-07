@@ -150,14 +150,17 @@ def _validate_outcome(outcome: AttemptOutcome) -> None:
         _identifier(outcome.provider_response_id, "provider_response_id", 256)
         if not re.fullmatch(r"[A-Za-z0-9_.:-]+", outcome.provider_response_id):
             raise UsageValidationError("Provider response ID must be opaque")
-    if outcome.usage_is_final is not None and type(outcome.usage_is_final) is not bool:
+    if (
+        outcome.usage_is_final is not None
+        and type(outcome.usage_is_final) is not bool  # noqa: E721
+    ):
         raise UsageValidationError("Invalid usage finality")
-    if type(outcome.conflicting_response_ids) is not bool:
+    if type(outcome.conflicting_response_ids) is not bool:  # noqa: E721
         raise UsageValidationError("Invalid response ID conflict flag")
     counts = [getattr(outcome, field) for field in _COUNTS]
     for value in [*counts, outcome.invalid_usage_frames]:
         if value is not None and (
-            type(value) is not int or not 0 <= value <= _MAX_BIGINT
+            type(value) is not int or not 0 <= value <= _MAX_BIGINT  # noqa: E721
         ):
             raise UsageValidationError("Invalid token count or diagnostic counter")
     if outcome.invalid_usage_frames is None:

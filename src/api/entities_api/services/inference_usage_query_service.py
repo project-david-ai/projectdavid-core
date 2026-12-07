@@ -200,7 +200,7 @@ class UsageFilters:
     def __post_init__(self):
         for value in (self.start_us, self.end_us):
             if value is not None and (
-                type(value) is not int or not 0 <= value <= _MAX_TIMESTAMP
+                type(value) is not int or not 0 <= value <= _MAX_TIMESTAMP  # noqa: E721
             ):
                 raise UsageValidationError("Invalid UTC microsecond timestamp")
         if (
@@ -356,7 +356,9 @@ def _decode_cursor(after):
         if not isinstance(value, list) or len(value) != 2:
             raise ValueError
         timestamp, attempt_id = value
-        if type(timestamp) is not int or not 0 <= timestamp <= _MAX_TIMESTAMP:
+        if (
+            type(timestamp) is not int or not 0 <= timestamp <= _MAX_TIMESTAMP
+        ):  # noqa: E721
             raise ValueError
         if (
             not isinstance(attempt_id, str)
@@ -379,7 +381,7 @@ def list_usage_attempts(
 ) -> dict:
     """Descending keyset pagination over immutable reservation identity."""
     conditions = _tenant_conditions(owner_user_id, filters)
-    if type(limit) is not int or not 1 <= limit <= _MAX_PAGE:
+    if type(limit) is not int or not 1 <= limit <= _MAX_PAGE:  # noqa: E721
         raise UsageValidationError("Usage page limit must be between 1 and 100")
     attempt = InferenceUsageAttempt
     if after is not None:

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 
 def _count(value):
-    if type(value) is not int or value < 0:
+    if type(value) is not int or value < 0:  # noqa: E721
         raise ValueError("Expected a non-negative integer token count")
     return value
 
