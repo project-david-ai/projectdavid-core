@@ -81,6 +81,9 @@ class DurableInferenceAccounting:
 
     def _claim(self, reservation):
         with self._session_factory() as db, db.begin():
+            reservation = self._service.resolve_execution_lineage(
+                db, identity=reservation
+            )
             self._service.reserve_attempt(db, identity=reservation)
             if not self._service.claim_attempt(
                 db,
@@ -101,6 +104,10 @@ class DurableInferenceAccounting:
             run_id=identity.run_id,
             thread_id=identity.thread_id,
             requested_assistant_id=identity.requested_assistant_id,
+            root_run_id=identity.root_run_id,
+            effective_assistant_id=identity.effective_assistant_id,
+            execution_epoch_id=identity.execution_epoch_id,
+            execution_actor_id=identity.execution_actor_id,
         )
         return await _complete_transaction(lambda: self._claim(reservation))
 

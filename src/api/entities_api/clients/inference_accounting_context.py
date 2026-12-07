@@ -11,7 +11,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 from uuid import uuid4
 
@@ -29,6 +29,10 @@ class InferenceIdentity:
     run_id: str | None = None
     thread_id: str | None = None
     requested_assistant_id: str | None = None
+    root_run_id: str | None = None
+    effective_assistant_id: str | None = None
+    execution_epoch_id: str | None = None
+    execution_actor_id: str | None = None
 
     @property
     def provider(self) -> str:
@@ -74,14 +78,42 @@ class _AccountingScope:
         self.logical_request_id = logical_request_id
         self.closed = False
         self._streams: set[Any] = set()
+        self._dispatch_started = False
 
     def track(self, stream):
         if self.closed:
             raise RuntimeError("Inference accounting scope is closed")
+        self._dispatch_started = True
         self._streams.add(stream)
 
     def discard(self, stream):
         self._streams.discard(stream)
+
+    def bind_supervisor(
+        self, *, run_id, owner_user_id, epoch_id, actor_id, assistant_id
+    ):
+        if (
+            self.closed
+            or self._dispatch_started
+            or self.identity.run_id != run_id
+            or self.identity.owner_user_id != owner_user_id
+            or not all((run_id, owner_user_id, epoch_id, actor_id, assistant_id))
+        ):
+            if self.durability is not None:
+                self.durability.fail("lineage")
+            raise InferenceAccountingError("Invalid supervisor accounting binding")
+        bound = replace(
+            self.identity,
+            root_run_id=run_id,
+            effective_assistant_id=assistant_id,
+            execution_epoch_id=epoch_id,
+            execution_actor_id=actor_id,
+        )
+        if self.identity.execution_epoch_id is not None and self.identity != bound:
+            if self.durability is not None:
+                self.durability.fail("lineage")
+            raise InferenceAccountingError("Conflicting supervisor accounting binding")
+        self.identity = bound
 
     async def claim(self, meter):
         if self.durability is None:
@@ -143,6 +175,21 @@ _current: ContextVar[_AccountingScope | None] = ContextVar(
 
 def current_accounting_scope():
     return _current.get()
+
+
+def bind_accounting_supervisor(
+    *, run_id, owner_user_id, epoch_id, actor_id, assistant_id
+):
+    """Bind the activated server-owned supervisor before any upstream I/O."""
+    scope = current_accounting_scope()
+    if scope is not None:
+        scope.bind_supervisor(
+            run_id=run_id,
+            owner_user_id=owner_user_id,
+            epoch_id=epoch_id,
+            actor_id=actor_id,
+            assistant_id=assistant_id,
+        )
 
 
 @asynccontextmanager

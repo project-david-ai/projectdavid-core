@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from fastapi import HTTPException
-from projectdavid_orm import InferenceUsageAttempt, ProviderKey, Run
+from projectdavid_orm import Action, InferenceUsageAttempt, ProviderKey, Run
 from projectdavid_orm.projectdavid_orm.execution_ledger import (
     ExecutionActor,
+    RunDelegation,
     RunExecutionEpoch,
 )
 from sqlalchemy import select
@@ -308,6 +309,147 @@ class InferenceUsageService:
             ).scalar_one_or_none()
             if key is None:
                 raise UsageConflict("Provider key does not match active owner/provider")
+
+    def resolve_execution_lineage(
+        self, db: Session, *, identity: AttemptReservation
+    ) -> AttemptReservation:
+        """Resolve identity in the same transaction as dispatch admission.
+
+        Supervisors bind their activated identity in the turn. Research workers
+        enter via an authenticated child Run; recover their identity only from
+        the durable delegation graph, never from Run or Assistant metadata.
+        """
+        _validate_reservation(identity)
+        if identity.run_id is None:
+            return identity
+
+        self._admit(db, identity.owner_user_id)
+        run = db.execute(
+            select(Run.id)
+            .where(
+                Run.id == identity.run_id,
+                Run.user_id == identity.owner_user_id,
+                Run.thread_id == identity.thread_id,
+                Run.assistant_id == identity.requested_assistant_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if run is None:
+            raise UsageConflict("Run identity does not match authenticated lineage")
+
+        # Owner admission serializes epoch creation/activation. Lock the Run
+        # first, then its root (if any), then the latest epoch. Reject a changed
+        # snapshot rather than silently selecting stale lineage.
+        latest = (
+            select(RunExecutionEpoch)
+            .where(RunExecutionEpoch.run_id == identity.run_id)
+            .order_by(RunExecutionEpoch.epoch_number.desc())
+            .limit(1)
+        )
+        hint = db.execute(latest).scalar_one_or_none()
+        hint_key = (hint.id, hint.root_run_id) if hint is not None else None
+        if hint is not None and hint.root_run_id != identity.run_id:
+            root = db.execute(
+                select(Run.id)
+                .where(
+                    Run.id == hint.root_run_id,
+                    Run.user_id == identity.owner_user_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if root is None:
+                raise UsageConflict("Root Run does not match authenticated lineage")
+        epoch = db.execute(
+            latest.with_for_update().execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        epoch_key = (epoch.id, epoch.root_run_id) if epoch is not None else None
+        if hint_key != epoch_key:
+            raise UsageConflict("Execution epoch changed during accounting admission")
+
+        if epoch is None:
+            if identity.execution_epoch_id is not None:
+                raise UsageConflict("Bound execution epoch not found")
+            return replace(
+                identity, effective_assistant_id=identity.requested_assistant_id
+            )
+        if epoch.owner_user_id != identity.owner_user_id or epoch.state not in (
+            "reserved",
+            "running",
+        ):
+            raise UsageConflict("Execution epoch is not active for this owner")
+
+        if epoch.root_run_id == identity.run_id:
+            # Never guess which root actor is executing from an active slot.
+            if (
+                identity.execution_epoch_id != epoch.id
+                or identity.root_run_id != epoch.root_run_id
+                or identity.execution_actor_id is None
+            ):
+                raise UsageConflict("Root execution requires its bound actor")
+            actor = db.execute(
+                select(ExecutionActor.id)
+                .where(
+                    ExecutionActor.id == identity.execution_actor_id,
+                    ExecutionActor.epoch_id == epoch.id,
+                    ExecutionActor.slot == "supervisor",
+                    ExecutionActor.execution_role.in_(
+                        ("research_supervisor", "senior_engineer")
+                    ),
+                    ExecutionActor.state == "active",
+                    ExecutionActor.assistant_id_snapshot
+                    == identity.effective_assistant_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if actor is None:
+                raise UsageConflict("Bound supervisor does not match active lineage")
+            return identity
+
+        if identity.execution_epoch_id is not None:
+            raise UsageConflict("Child execution cannot use a root supervisor binding")
+
+        # A child epoch alone is insufficient: require its actual parent
+        # delegation, same tenant/root, and the parent Action's Run.
+        edge = db.execute(
+            select(RunDelegation.id)
+            .join(
+                RunExecutionEpoch,
+                RunExecutionEpoch.id == RunDelegation.parent_epoch_id,
+            )
+            .join(Action, Action.id == RunDelegation.parent_action_id)
+            .join(Run, Run.id == RunExecutionEpoch.run_id)
+            .where(
+                RunDelegation.child_epoch_id == epoch.id,
+                RunExecutionEpoch.owner_user_id == identity.owner_user_id,
+                RunExecutionEpoch.root_run_id == epoch.root_run_id,
+                RunExecutionEpoch.run_id != identity.run_id,
+                Run.user_id == identity.owner_user_id,
+                Action.run_id == RunExecutionEpoch.run_id,
+            )
+        ).scalar_one_or_none()
+        if edge is None:
+            raise UsageConflict("Child execution lacks verified delegation ancestry")
+        actor = db.execute(
+            select(ExecutionActor)
+            .where(
+                ExecutionActor.epoch_id == epoch.id,
+                ExecutionActor.slot == "research_worker",
+                ExecutionActor.execution_role == "research_worker",
+                ExecutionActor.assistant_id_snapshot == identity.requested_assistant_id,
+                ExecutionActor.state == "active",
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if actor is None:
+            raise UsageConflict("Child execution lacks an active matching worker actor")
+        return replace(
+            identity,
+            root_run_id=epoch.root_run_id,
+            execution_epoch_id=epoch.id,
+            execution_actor_id=actor.id,
+            effective_assistant_id=actor.assistant_id_snapshot,
+        )
 
     def reserve_attempt(self, db: Session, *, identity: AttemptReservation):
         """Reserve a pending row; an exact replay returns the existing row.
