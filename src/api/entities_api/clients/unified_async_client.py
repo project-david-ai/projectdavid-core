@@ -8,6 +8,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 
 import httpx
 from anyio import CancelScope
+from anyio.lowlevel import checkpoint
 
 # Use one import identity across the legacy and src.api package paths.
 from entities_api.clients.inference_accounting_context import current_accounting_scope
@@ -149,7 +150,16 @@ class AsyncUnifiedInferenceClient:
         if usage_meter is not None:
             usage_meter.begin(model)
 
+        claimed = False
         try:
+            if accounting_scope is not None and accounting_scope.durability is not None:
+                interrupted = await accounting_scope.claim(usage_meter)
+                claimed = True
+                if interrupted:
+                    raise asyncio.CancelledError
+                # A cancellation deferred during the committed claim must be
+                # observed before sending anything to the provider.
+                await checkpoint()
             # Context manager ensures request cleanup, but keeps connection open in pool
             async with self.client.stream("POST", url, json=payload) as response:
                 if response.status_code != 200:
@@ -179,10 +189,11 @@ class AsyncUnifiedInferenceClient:
                             )
                             # Preserve transport termination independently of the
                             # provider's optional model-level finish_reason.
-                            yield {
-                                "_projectdavid_sse_done": True,
-                                "malformed_frame": malformed_frame,
-                            }
+                            if not claimed:
+                                yield {
+                                    "_projectdavid_sse_done": True,
+                                    "malformed_frame": malformed_frame,
+                                }
                             break
                         try:
                             chunk_data = json.loads(clean_line)
@@ -203,7 +214,7 @@ class AsyncUnifiedInferenceClient:
                             malformed_frame = True
                             continue
 
-                if malformed_frame and not sse_done:
+                if malformed_frame and not sse_done and not claimed:
                     yield {"_projectdavid_sse_malformed": True}
 
         except asyncio.CancelledError:
@@ -222,7 +233,21 @@ class AsyncUnifiedInferenceClient:
             if usage_meter is not None:
                 usage_meter.finish(status)
                 if accounting_scope is not None:
-                    accounting_scope.report(usage_meter)
+                    if claimed:
+                        interrupted = await accounting_scope.finalize(usage_meter)
+                        if interrupted:
+                            raise asyncio.CancelledError
+                    if claimed or accounting_scope.durability is None:
+                        accounting_scope.report(usage_meter)
+
+        # Do not deliver a terminal transport marker before durable finalization.
+        if claimed and sse_done:
+            yield {
+                "_projectdavid_sse_done": True,
+                "malformed_frame": malformed_frame,
+            }
+        elif claimed and malformed_frame:
+            yield {"_projectdavid_sse_malformed": True}
 
     async def aclose(self):
         """Manually close the underlying client."""
