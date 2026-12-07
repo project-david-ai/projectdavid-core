@@ -27,7 +27,6 @@ MUTABLE_RUN_FIELDS = {
     "last_error",
     "incomplete_details",
     "current_turn",
-    "usage",
     "meta_data",
 }
 
@@ -504,6 +503,8 @@ class RunService:
 
         Accepts any subset of MUTABLE_RUN_FIELDS. All other kwargs are silently
         ignored so callers cannot accidentally corrupt structural columns.
+        Usage is an explicit exception: it is read-only and must come from
+        the inference attempt ledger.
 
         user_id is optional:
           - Pass it from the user-facing PATCH router to enforce ownership.
@@ -514,6 +515,9 @@ class RunService:
             svc.update_run_fields(run_id, user_id=uid, started_at=int(time.time()))
             svc.update_run_fields(run_id, completed_at=int(time.time()))
         """
+        if "usage" in kwargs:
+            raise HTTPException(422, "Run usage is read-only.")
+
         safe = {k: v for k, v in kwargs.items() if k in MUTABLE_RUN_FIELDS}
 
         if not safe:
