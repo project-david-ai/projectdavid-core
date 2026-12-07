@@ -245,3 +245,89 @@ def test_generic_run_field_writer_rejects_usage(monkeypatch):
                 "root", user_id=owner, usage={"total_tokens": 1}
             )
         assert error.value.status_code == 422
+
+
+@pytest.fixture
+def run_service(db, monkeypatch):
+    from contextlib import nullcontext
+
+    from src.api.entities_api.services import runs_service
+
+    monkeypatch.setattr(runs_service, "SessionLocal", lambda: nullcontext(db))
+    monkeypatch.setenv("INFERENCE_USAGE_PERSISTENCE", "1")
+    return runs_service.RunService()
+
+
+def test_retrieve_run_exposes_typed_usage(db, run_service):
+    record(db, "root-attempt")
+    record(db, "worker-attempt", run_id="child")
+    run = run_service.retrieve_run("root", user_id="a")
+    assert run.usage.total_tokens == 30
+    assert run.usage.direct.total_tokens == 15
+    assert run.usage.delegated.total_tokens == 15
+    assert run.usage.provider_reported.coverage.total_tokens.observed_attempts == 2
+    assert run.model_dump(mode="json")["usage"]["total_tokens"] == 30
+
+
+def test_retrieve_run_without_records_returns_null(run_service):
+    assert run_service.retrieve_run("root", user_id="a").usage is None
+
+
+def test_retrieve_run_unknown_tokens_returns_summary(db, run_service):
+    unknown(db, "unknown")
+    usage = run_service.retrieve_run("root", user_id="a").usage
+    assert usage.total_tokens is None
+    assert usage.attempt_count == 1
+    assert usage.provider_reported.coverage.total_tokens.unknown_attempts == 1
+
+
+def test_disabled_retrieval_does_not_query_ledger(run_service, monkeypatch):
+    from src.api.entities_api.services import inference_usage_query_service
+
+    def unexpected_query(*args, **kwargs):
+        pytest.fail("Disabled accounting must not query the ledger")
+
+    monkeypatch.setattr(
+        inference_usage_query_service, "summarize_run_usage", unexpected_query
+    )
+    monkeypatch.setenv("INFERENCE_USAGE_PERSISTENCE", "0")
+    assert run_service.retrieve_run("root", user_id="a").usage is None
+
+
+def test_internal_poll_does_not_query_ledger(run_service, monkeypatch):
+    from src.api.entities_api.services import inference_usage_query_service
+
+    def unexpected_query(*args, **kwargs):
+        pytest.fail("Internal Run polling must not query the ledger")
+
+    monkeypatch.setattr(
+        inference_usage_query_service, "summarize_run_usage", unexpected_query
+    )
+    assert run_service.retrieve_run("root").usage is None
+
+
+def test_foreign_run_rejected_before_accounting_query(run_service, monkeypatch):
+    from src.api.entities_api.services import inference_usage_query_service
+
+    def unexpected_query(*args, **kwargs):
+        pytest.fail("Foreign Run must not query the ledger")
+
+    monkeypatch.setattr(
+        inference_usage_query_service, "summarize_run_usage", unexpected_query
+    )
+    with pytest.raises(HTTPException) as error:
+        run_service.retrieve_run("root", user_id="b")
+    assert error.value.status_code == 403
+
+
+def test_retrieve_run_ledger_failure_is_not_hidden(run_service, monkeypatch):
+    from src.api.entities_api.services import inference_usage_query_service
+
+    def failed_query(*args, **kwargs):
+        raise RuntimeError("ledger unavailable")
+
+    monkeypatch.setattr(
+        inference_usage_query_service, "summarize_run_usage", failed_query
+    )
+    with pytest.raises(RuntimeError, match="ledger unavailable"):
+        run_service.retrieve_run("root", user_id="a")
