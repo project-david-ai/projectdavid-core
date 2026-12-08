@@ -28,6 +28,10 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 from urllib.parse import urldefrag
 
 from entities_api.cache.assistant_cache import AssistantCache
+from entities_api.clients.inference_accounting_context import (
+    bind_accounting_supervisor,
+    inference_accounting_turn,
+)
 from entities_api.dependencies import get_redis_sync
 from entities_api.platform_tools.delegated_model_map.delegation_model_map import (
     get_delegated_model,
@@ -405,6 +409,13 @@ class OrchestratorCore(
         # Apply the identity only after resolving its durable snapshot.
         self.assistant_id = ephemeral_lead.id
         self.ephemeral_supervisor_id = ephemeral_lead.id
+        bind_accounting_supervisor(
+            run_id=run_id,
+            owner_user_id=user_id,
+            epoch_id=epoch["id"],
+            actor_id=actor["id"],
+            assistant_id=ephemeral_lead.id,
+        )
 
         # Reload the supervisor's own prompt and tool configuration.
         self.assistant_config = {}
@@ -783,18 +794,21 @@ class OrchestratorCore(
                 final_content_frames = []
                 final_text_parts = []
                 try:
-                    async with aclosing(
-                        self.stream(
-                            thread_id=thread_id,
-                            message_id=current_message_id,
-                            run_id=run_id,
-                            assistant_id=assistant_id,
-                            model=model,
-                            force_refresh=(turn_count > 1),
-                            api_key=api_key,
-                            **kwargs,
-                        )
-                    ) as provider_stream:
+                    async with (
+                        inference_accounting_turn(),
+                        aclosing(
+                            self.stream(
+                                thread_id=thread_id,
+                                message_id=current_message_id,
+                                run_id=run_id,
+                                assistant_id=assistant_id,
+                                model=model,
+                                force_refresh=(turn_count > 1),
+                                api_key=api_key,
+                                **kwargs,
+                            )
+                        ) as provider_stream,
+                    ):
                         async for chunk in provider_stream:
                             # Research text from a tool-bearing turn is not a final
                             # answer. The opted-in adapters leave final persistence

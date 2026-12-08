@@ -4,6 +4,10 @@ from contextlib import asynccontextmanager
 from typing import Dict, List, Literal, Optional
 
 from anyio import CancelScope, Event, Lock, create_task_group, sleep
+from entities_api.clients.inference_accounting_context import (
+    InferenceIdentity,
+    inference_accounting_scope,
+)
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from projectdavid_common import ValidationInterface
@@ -287,14 +291,23 @@ async def completions(
             stream_request.model,
         )
         try:
-            completion = await StatelessInferenceService(redis=redis).create_completion(
-                model=stream_request.model,
-                messages=stream_request.inference_messages(),
-                provider_api_key=provider_api_key,
-                max_tokens=stream_request.max_tokens,
-                temperature=stream_request.temperature,
-                top_p=stream_request.top_p,
-            )
+            async with inference_accounting_scope(
+                InferenceIdentity(
+                    owner_user_id=authenticated_user_id,
+                    requested_model=stream_request.model,
+                    provider_key_id=stream_request.provider_key_id,
+                )
+            ):
+                completion = await StatelessInferenceService(
+                    redis=redis
+                ).create_completion(
+                    model=stream_request.model,
+                    messages=stream_request.inference_messages(),
+                    provider_api_key=provider_api_key,
+                    max_tokens=stream_request.max_tokens,
+                    temperature=stream_request.temperature,
+                    top_p=stream_request.top_p,
+                )
         except Exception as exc:
             logging_utility.error(
                 "Stateless completion failed: %s",
@@ -492,24 +505,34 @@ async def completions(
     # ------------------------------------------------------------------
     async def event_generator():
         run_id = stream_request.run_id
-        execution = general_handler_instance.process_conversation(
-            thread_id=stream_request.thread_id,
-            message_id=stream_request.message_id,
-            run_id=run_id,
-            assistant_id=stream_request.assistant_id,
-            model=effective_model,
-            stream_reasoning=False,
-            api_key=provider_api_key,
-            project_david_api_key=project_api_key,
-            provider_key_id=stream_request.provider_key_id,
-            **execution_options,
-        )
-        async with _closing_execution(execution):
-            async for chunk in execution:
-                if is_untrusted_media_frame(chunk):
-                    logging_utility.warning("Discarding untrusted web_media frame")
-                    continue
-                yield chunk
+        async with inference_accounting_scope(
+            InferenceIdentity(
+                owner_user_id=authenticated_user_id,
+                requested_model=effective_model,
+                provider_key_id=stream_request.provider_key_id,
+                run_id=run_id,
+                thread_id=stream_request.thread_id,
+                requested_assistant_id=stream_request.assistant_id,
+            )
+        ):
+            execution = general_handler_instance.process_conversation(
+                thread_id=stream_request.thread_id,
+                message_id=stream_request.message_id,
+                run_id=run_id,
+                assistant_id=stream_request.assistant_id,
+                model=effective_model,
+                stream_reasoning=False,
+                api_key=provider_api_key,
+                project_david_api_key=project_api_key,
+                provider_key_id=stream_request.provider_key_id,
+                **execution_options,
+            )
+            async with _closing_execution(execution):
+                async for chunk in execution:
+                    if is_untrusted_media_frame(chunk):
+                        logging_utility.warning("Discarding untrusted web_media frame")
+                        continue
+                    yield chunk
 
     # ------------------------------------------------------------------
     # PATH A: STREAMING (default)

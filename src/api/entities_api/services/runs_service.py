@@ -1,5 +1,6 @@
 # src/api/entities_api/services/runs_service.py
 import json
+import os
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,7 +28,6 @@ MUTABLE_RUN_FIELDS = {
     "last_error",
     "incomplete_details",
     "current_turn",
-    "usage",
     "meta_data",
 }
 
@@ -121,7 +121,9 @@ class RunService:
             tool_choice=r.tool_choice or "none",
             tools=(r.tools if r.tools is not None else []),
             truncation_strategy=raw_truncation,
-            usage=r.usage or {},
+            # Legacy Run.usage is not authoritative. Only authenticated
+            # detailed retrieval attaches an aggregate from the attempt ledger.
+            usage=None,
             temperature=r.temperature if r.temperature is not None else 0.7,
             top_p=r.top_p if r.top_p is not None else 0.9,
             tool_resources=self._ensure_dict(r.tool_resources),
@@ -360,6 +362,19 @@ class RunService:
                 self._assert_owner(run, user_id)
 
             base_data = self._to_read_model(run).dict()
+            if (
+                user_id is not None
+                and os.getenv("INFERENCE_USAGE_PERSISTENCE", "0") == "1"
+            ):
+                # Lazy import keeps disabled runtimes compatible with the old
+                # ORM wheel. Do not swallow a missing table or DB read failure.
+                from src.api.entities_api.services.inference_usage_query_service import (
+                    summarize_run_usage,
+                )
+
+                summary = summarize_run_usage(db, owner_user_id=user_id, run_id=run.id)
+                if summary["attempt_count"]:
+                    base_data["usage"] = summary
             return validator.RunReadDetailed(**base_data, actions=[])
 
     @staticmethod
@@ -504,6 +519,8 @@ class RunService:
 
         Accepts any subset of MUTABLE_RUN_FIELDS. All other kwargs are silently
         ignored so callers cannot accidentally corrupt structural columns.
+        Usage is an explicit exception: it is read-only and must come from
+        the inference attempt ledger.
 
         user_id is optional:
           - Pass it from the user-facing PATCH router to enforce ownership.
@@ -514,6 +531,9 @@ class RunService:
             svc.update_run_fields(run_id, user_id=uid, started_at=int(time.time()))
             svc.update_run_fields(run_id, completed_at=int(time.time()))
         """
+        if "usage" in kwargs:
+            raise HTTPException(422, "Run usage is read-only.")
+
         safe = {k: v for k, v in kwargs.items() if k in MUTABLE_RUN_FIELDS}
 
         if not safe:
