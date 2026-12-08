@@ -126,6 +126,8 @@ COPY --from=rust_builder /build/fc_parser/target/wheels/        /tmp/rs_wheels/
 RUN pip install --no-cache-dir /tmp/rs_wheels/*.whl && \
     rm -rf /tmp/rs_wheels
 
+RUN python -m pip check
+
 COPY src /app/src
 COPY docker/api/init_and_run_api.sh /app/init_and_run_api.sh
 COPY docker/api/supervisord.conf    /etc/supervisor/conf.d/supervisord.conf
