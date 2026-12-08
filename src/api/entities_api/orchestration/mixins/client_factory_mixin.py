@@ -5,8 +5,8 @@ from dotenv import load_dotenv
 
 # Import your AsyncHyperbolicClient definition
 from entities_api.clients.unified_async_client import (
-    _ACTIVE_CLIENTS,
     AsyncUnifiedInferenceClient,
+    get_cached_client,
 )
 from projectdavid import Entity
 from projectdavid_common.utilities.logging_service import LoggingUtility
@@ -75,21 +75,6 @@ class ClientFactoryMixin:
         Returns a cached client instance for the given API key/Base URL combo.
         This prevents SSL Handshake overhead on every request.
         """
-        cache_key = f"{api_key[-6:]}@{base_url}"  # Simple hash key
-
-        if cache_key not in _ACTIVE_CLIENTS:
-            client = AsyncUnifiedInferenceClient(
-                api_key=api_key, base_url=base_url, enable_chunk_logging=enable_logging
-            )
-            _ACTIVE_CLIENTS[cache_key] = client
-
-        # Check if the event loop is closed (rare edge case in some runners)
-        client = _ACTIVE_CLIENTS[cache_key]
-        if client.client.is_closed:
-            # Re-create if closed
-            client = AsyncUnifiedInferenceClient(
-                api_key=api_key, base_url=base_url, enable_chunk_logging=enable_logging
-            )
-            _ACTIVE_CLIENTS[cache_key] = client
-
-        return client
+        return get_cached_client(
+            api_key=api_key, base_url=base_url, enable_logging=enable_logging
+        )
