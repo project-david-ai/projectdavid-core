@@ -20,11 +20,11 @@ transformers>=4.33.0,<5.0.0
 
 # ------------------------------------------------------------------ #
 # Internal packages
-projectdavid>=1.123.0
+projectdavid>=1.124.0
 # <--Depends on projectdavid-orm
 projectdavid-services>=1.2.0
-projectdavid-orm>=1.19.0
-projectdavid-common>=0.80.0
+projectdavid-orm>=1.21.0
+projectdavid-common>=0.82.0
 
 # web search tools
 html2text>=2024.2.26
