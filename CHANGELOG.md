@@ -1,3 +1,27 @@
+# [1.70.0](https://github.com/project-david-ai/projectdavid-core/compare/v1.69.2...v1.70.0) (2026-12-08)
+
+
+### Bug Fixes
+
+* **db:** reconcile generated artifact migration ancestry ([692295e](https://github.com/project-david-ai/projectdavid-core/commit/692295ec4cd078b0ddd12ee84e064590b04face1))
+* **deps:** require published inference accounting dependencies ([36c5fd2](https://github.com/project-david-ai/projectdavid-core/commit/36c5fd240f592bdc35b852031ed140360142d966))
+* **lint:** preserve strict accounting type validation ([b96de8f](https://github.com/project-david-ai/projectdavid-core/commit/b96de8f21bf993a22725e9a9f1e63621ca1ba78f))
+* **lint:** separate cursor type and range validation ([68c7367](https://github.com/project-david-ai/projectdavid-core/commit/68c73675f75f43f68f444c24aa32f573874cdc7b))
+* **tests:** restore research accounting namespace compatibility ([71732dc](https://github.com/project-david-ai/projectdavid-core/commit/71732dc9962b4bb84bdf5936b5ffebc61022067a))
+
+
+### Features
+
+* **accounting:** aggregate authoritative token consumption per run ([6aef05b](https://github.com/project-david-ai/projectdavid-core/commit/6aef05b50fb03d1555f28e29602561e868a84346))
+* **accounting:** attribute inference usage to durable execution lineage ([2d78a2e](https://github.com/project-david-ai/projectdavid-core/commit/2d78a2e70cee9eec49daa728dd3ba48bdea3f54e))
+* **accounting:** expose authenticated tenant usage API ([e191033](https://github.com/project-david-ai/projectdavid-core/commit/e191033aef33e8dbe09cea7b4448038bc1837427))
+* **accounting:** expose authoritative token usage through run retrieval ([72ea3f3](https://github.com/project-david-ai/projectdavid-core/commit/72ea3f3770a56f366f9bcb75c43a8b3815757a1d))
+* **accounting:** implement tenant-wide usage queries and attempt pagination ([446ffbd](https://github.com/project-david-ai/projectdavid-core/commit/446ffbdbfe0203f5f0f912aa25211cdeaa41f167))
+* **accounting:** implement transactional inference usage persistence ([7e9b8b5](https://github.com/project-david-ai/projectdavid-core/commit/7e9b8b59e5b9fe24a27234b1e0bf62c3253c6306))
+* **accounting:** instrument provider inference attempts with canonical token usage ([cfad24b](https://github.com/project-david-ai/projectdavid-core/commit/cfad24baab6b60095641355f82e8225e19d0175d))
+* **accounting:** integrate durable persistence into inference transport ([b7b473a](https://github.com/project-david-ai/projectdavid-core/commit/b7b473a734ba602ec29a2686e53f4bbf67fa3a09))
+* **db:** introduce durable inference usage ledger migration ([133a04f](https://github.com/project-david-ai/projectdavid-core/commit/133a04fd1c34f751908abeea4e534a6241858ae6))
+
 ## [1.69.2](https://github.com/project-david-ai/projectdavid-core/compare/v1.69.1...v1.69.2) (2026-12-04)
 
 
