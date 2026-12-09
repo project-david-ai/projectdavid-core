@@ -1,3 +1,11 @@
+## [1.70.1](https://github.com/project-david-ai/projectdavid-core/compare/v1.70.0...v1.70.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **api:** align OpenTelemetry dependencies and validate runtime integrity ([ee29013](https://github.com/project-david-ai/projectdavid-core/commit/ee290132eb9ee628c589ebabc6cf7889fe1002e8))
+* **streaming:** preserve fenced JSON in assistant responses ([806df49](https://github.com/project-david-ai/projectdavid-core/commit/806df4946eb764a1d1a0640ce76a5194556c1a59))
+
 # [1.70.0](https://github.com/project-david-ai/projectdavid-core/compare/v1.69.2...v1.70.0) (2026-12-08)
 
 
