@@ -456,11 +456,18 @@ class DeltaNormalizer:
                                         "fc",
                                         "tool_call_xml",
                                         "tool_code_xml",
-                                        "md_json_block",
                                     ]:
                                         xml_tool_buffer = ""
                                 buffer = buffer[len(tag) :]
-                                if tag == cls.NAKED_JSON_START:
+                                if tag == cls.MD_JSON_START:
+                                    # Markdown is display content, not a tool envelope.
+                                    has_emitted_text = True
+                                    yield {
+                                        "type": "content",
+                                        "content": tag,
+                                        "run_id": run_id,
+                                    }
+                                elif tag == cls.NAKED_JSON_START:
                                     yield {
                                         "type": "call_arguments",
                                         "content": tag,
@@ -527,17 +534,44 @@ class DeltaNormalizer:
                         buffer = buffer[1:]
                         yielded_something = True
 
+                    elif state == "md_json_block":
+                        # Preserve both fences and their payload. Retain only a
+                        # possible partial closing delimiter between deltas.
+                        end = buffer.find(cls.MD_END)
+                        if end >= 0:
+                            end += len(cls.MD_END)
+                            yield {
+                                "type": "content",
+                                "content": buffer[:end],
+                                "run_id": run_id,
+                            }
+                            buffer = buffer[end:]
+                            state = "content"
+                            yielded_something = True
+                        else:
+                            keep = 0
+                            for size in range(1, len(cls.MD_END)):
+                                if buffer.endswith(cls.MD_END[:size]):
+                                    keep = size
+                            cutoff = len(buffer) - keep
+                            if cutoff:
+                                yield {
+                                    "type": "content",
+                                    "content": buffer[:cutoff],
+                                    "run_id": run_id,
+                                }
+                            buffer = buffer[cutoff:]
+                            break
+
                     elif state in [
                         "fc",
                         "tool_call_xml",
                         "tool_code_xml",
-                        "md_json_block",
                     ]:
                         end_tag = {
                             "fc": cls.FC_END,
                             "tool_call_xml": cls.TC_END,
                             "tool_code_xml": cls.TCODE_END,
-                            "md_json_block": cls.MD_END,
                         }[state]
 
                         if buffer.startswith(end_tag):
@@ -850,7 +884,6 @@ class DeltaNormalizer:
                 "fc",
                 "tool_call_xml",
                 "tool_code_xml",
-                "md_json_block",
                 "naked_json",
             ]:
                 yield {"type": "call_arguments", "content": buffer, "run_id": run_id}
@@ -858,7 +891,7 @@ class DeltaNormalizer:
                 yield {"type": "decision", "content": buffer, "run_id": run_id}
             elif state == "plan":
                 yield {"type": "plan", "content": buffer, "run_id": run_id}
-            elif state == "content":
+            elif state in ("content", "md_json_block"):
                 yield {"type": "content", "content": buffer, "run_id": run_id}
 
         LOG.info(

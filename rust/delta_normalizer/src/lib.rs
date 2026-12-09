@@ -206,12 +206,16 @@ fn handle_content_dispatch(ctx: &mut Ctx) -> bool {
                 ctx.state = *ns;
                 if matches!(
                     ctx.state,
-                    ST_FC | ST_TOOL_CALL_XML | ST_TOOL_CODE_XML | ST_MD_JSON_BLOCK
+                    ST_FC | ST_TOOL_CALL_XML | ST_TOOL_CODE_XML
                 ) {
                     ctx.xtb = String::new();
                 }
             }
             ctx.consume_tag(tag);
+            if ctx.state == ST_MD_JSON_BLOCK {
+                // Markdown is display content, not a tool envelope.
+                ctx.emit_content((*tag).to_string());
+            }
             return true;
         }
     }
@@ -272,12 +276,37 @@ fn handle_think_plan_decision(ctx: &mut Ctx) -> bool {
     true
 }
 
+fn handle_md_json_block(ctx: &mut Ctx) -> bool {
+    // Preserve both fences and the payload. Keep at most two trailing
+    // backticks if the closing delimiter spans provider deltas.
+    if let Some(pos) = ctx.buf.find(MD_END) {
+        let end = pos + MD_END.len();
+        let text = ctx.buf[..end].to_string();
+        ctx.buf = ctx.buf[end..].to_string();
+        ctx.emit_content(text);
+        ctx.state = ST_CONTENT;
+        return true;
+    }
+
+    let keep = (1..MD_END.len())
+        .rev()
+        .find(|&size| ctx.buf.ends_with(&MD_END[..size]))
+        .unwrap_or(0);
+    let cutoff = ctx.buf.len() - keep;
+    if cutoff > 0 {
+        let text = ctx.buf[..cutoff].to_string();
+        ctx.buf = ctx.buf[cutoff..].to_string();
+        ctx.emit_content(text);
+    }
+    false
+}
+
 fn handle_xml_tool(ctx: &mut Ctx) -> bool {
     let end_tag: &str = match ctx.state {
         ST_FC => FC_END,
         ST_TOOL_CALL_XML => TC_END,
         ST_TOOL_CODE_XML => TCODE_END,
-        _ => MD_END,
+        _ => unreachable!("non-tool state in handle_xml_tool"),
     };
 
     if ctx.buf.starts_with(end_tag) {
@@ -518,9 +547,8 @@ fn process(ctx: &mut Ctx) {
         let cont = match ctx.state {
             ST_CONTENT => handle_content(ctx),
             ST_THINK | ST_PLAN | ST_DECISION => handle_think_plan_decision(ctx),
-            ST_FC | ST_TOOL_CALL_XML | ST_TOOL_CODE_XML | ST_MD_JSON_BLOCK => {
-                handle_xml_tool(ctx)
-            }
+            ST_FC | ST_TOOL_CALL_XML | ST_TOOL_CODE_XML => handle_xml_tool(ctx),
+            ST_MD_JSON_BLOCK => handle_md_json_block(ctx),
             ST_NAKED_JSON => handle_naked_json(ctx),
             ST_KIMI_ROUTER => handle_kimi_router(ctx),
             ST_KIMI_ARGS => handle_kimi_args(ctx),
