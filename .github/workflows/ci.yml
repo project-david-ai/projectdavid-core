@@ -930,17 +930,41 @@ jobs:
           echo "| router | \`${VERSION}\` | \`${MINOR}\` | \`${MAJOR}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "| ingestion-worker | \`${VERSION}\` | \`${MINOR}\` | \`${MAJOR}\` |" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "📦 Update projectdavid-platform with production image tags"
+      - name: "🔑 Mint Platform updater App token"
         if: steps.release.outputs.released == 'true'
+        id: platform-updater-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.PLATFORM_UPDATER_APP_ID }}
+          private-key: ${{ secrets.PLATFORM_UPDATER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: projectdavid-platform
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: "📦 Propose Platform production image pins"
+        if: steps.release.outputs.released == 'true'
+        shell: bash
         env:
-          PLATFORM_REPO_PAT: ${{ secrets.PRODUCTION_PLATFORM_REPO_PAT }}
+          GH_TOKEN: ${{ steps.platform-updater-token.outputs.token }}
+          GH_REPO: project-david-ai/projectdavid-platform
           VERSION: ${{ steps.release.outputs.version }}
         run: |
-          git clone https://x-access-token:${PLATFORM_REPO_PAT}@github.com/project-david-ai/projectdavid-platform.git /tmp/platform
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a stable Core version, got $VERSION"
+            exit 1
+          fi
+          CURR_MINOR=${VERSION%.*}
+          BRANCH="automation/core-images-${CURR_MINOR}"
+          gh auth setup-git
+          git clone --branch dev --single-branch "https://github.com/${GH_REPO}.git" /tmp/platform
           cd /tmp/platform
+          git config user.email "ci@projectdavid.ai"
+          git config user.name "Project David CI"
+          BASE_SHA=$(git rev-parse HEAD)
 
-          # Do not advance platform pins without the matching base service in
-          # both the root and packaged Compose templates.
+          # Keep the native ingestion provisioning guard in both base templates.
           for FILE in docker-compose.yml projectdavid_platform/docker-compose.yml; do
             if ! grep -Eq '^[[:space:]]+ingestion-worker:[[:space:]]*$' "$FILE" ||
                ! grep -Eq 'image:[[:space:]]+thanosprime/projectdavid-core-ingestion-worker:[0-9]+\.[0-9]+(\.[0-9]+)?([[:space:]]|$)' "$FILE"; then
@@ -949,71 +973,90 @@ jobs:
             fi
           done
 
-          git config user.email "ci@projectdavid.ai"
-          git config user.name "Project David CI"
+          # Update only Core image references in the existing allowlist. A patch
+          # release with already-correct rolling minor pins produces no diff.
+          python - "$CURR_MINOR" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
 
-          # Rolling-tag guard:
-          # Platform YMLs pin core images to the MINOR tag (e.g. :1.43).
-          # Patch releases re-tag :1.43 automatically, so no Platform release
-          # is needed for patch-only Core releases.
-          CURR_MINOR=$(echo "${VERSION}" | cut -d. -f1-2)
-          PREV_MINOR=$(grep -oP 'projectdavid-core-api:\K[0-9]+\.[0-9]+' docker-compose.yml 2>/dev/null | head -1 || echo "")
+          minor = sys.argv[1]
+          target = tuple(map(int, minor.split(".")))
+          variants = ("", ".gpu", ".ollama", ".training", ".vllm")
+          paths = [Path(root) / f"docker-compose{variant}.yml"
+                   for root in (".", "projectdavid_platform") for variant in variants]
+          paths.append(Path("PINNED_IMAGES.md"))
+          pattern = re.compile(
+              r"(thanosprime/projectdavid-core-[a-z0-9_-]+):"
+              r"(\d+\.\d+(?:\.\d+)?|latest)(?![\w.-])"
+          )
+          updates = {}
+          for path in paths:
+              if not path.is_file():
+                  continue
+              content = path.read_bytes().decode("utf-8")
+              for match in pattern.finditer(content):
+                  tag = match.group(2)
+                  if tag != "latest" and tuple(map(int, tag.split(".")[:2])) > target:
+                      raise SystemExit(f"Refusing to downgrade {path}: {tag} -> {minor}")
+              updated = pattern.sub(lambda match: f"{match.group(1)}:{minor}", content)
+              if updated != content:
+                  updates[path] = updated
+          for path, content in updates.items():
+              path.write_bytes(content.encode("utf-8"))
+              print(f"Updated: {path}")
+          PY
 
-          echo "Previous platform pinned minor: ${PREV_MINOR:-<none>}"
-          echo "Current core release minor:     ${CURR_MINOR}"
-
-          if [ -n "${PREV_MINOR}" ] && [ "${PREV_MINOR}" = "${CURR_MINOR}" ] &&
-             grep -Fxq "    image: thanosprime/projectdavid-core-ingestion-worker:${CURR_MINOR}" docker-compose.yml &&
-             grep -Fxq "    image: thanosprime/projectdavid-core-ingestion-worker:${CURR_MINOR}" projectdavid_platform/docker-compose.yml; then
-            echo "✅ Patch release within same minor series (${CURR_MINOR}.x)."
-            echo "   Operators on :${CURR_MINOR} receive the new image on next pull/restart."
-            echo "   No platform update required."
+          git add -- docker-compose*.yml projectdavid_platform/docker-compose*.yml
+          if [ -f PINNED_IMAGES.md ]; then
+            git add -- PINNED_IMAGES.md
+          fi
+          if git diff --cached --quiet; then
+            echo "Platform already pins Core :${CURR_MINOR}; no update required."
             exit 0
           fi
+          git diff --cached --check
 
-          echo "🚀 Minor/major bump detected (${PREV_MINOR:-<none>} → ${CURR_MINOR})."
-          echo "   Updating platform YMLs to pin :${CURR_MINOR}"
-
-          YML_FILES=(
-            "docker-compose.yml"
-            "docker-compose.gpu.yml"
-            "docker-compose.ollama.yml"
-            "docker-compose.training.yml"
-            "docker-compose.vllm.yml"
-            "projectdavid_platform/docker-compose.yml"
-            "projectdavid_platform/docker-compose.gpu.yml"
-            "projectdavid_platform/docker-compose.ollama.yml"
-            "projectdavid_platform/docker-compose.training.yml"
-            "projectdavid_platform/docker-compose.vllm.yml"
-          )
-
-          for FILE in "${YML_FILES[@]}"; do
-            if [ ! -f "$FILE" ]; then
-              echo "Skipping missing file: $FILE"
-              continue
-            fi
-
-            sed -i "s|thanosprime/projectdavid-core-\([^:]*\):[0-9]*\.[0-9]*\.[0-9]*|thanosprime/projectdavid-core-\1:${CURR_MINOR}|g" "$FILE"
-            sed -i "s|thanosprime/projectdavid-core-\([^:]*\):[0-9]*\.[0-9]*\b|thanosprime/projectdavid-core-\1:${CURR_MINOR}|g" "$FILE"
-            sed -i "s|thanosprime/projectdavid-core-\([^:]*\):latest|thanosprime/projectdavid-core-\1:${CURR_MINOR}|g" "$FILE"
-            echo "Updated: $FILE"
-          done
-
-          if [ -f "PINNED_IMAGES.md" ]; then
-            sed -i "s|:[0-9]*\.[0-9]*\.[0-9]*|:${CURR_MINOR}|g" PINNED_IMAGES.md
-            sed -i "s|:latest|:${CURR_MINOR}|g" PINNED_IMAGES.md
-            echo "Updated: PINNED_IMAGES.md"
+          # Never open an update from a dev branch missing current main history.
+          git fetch origin main
+          if ! git merge-base --is-ancestor FETCH_HEAD "$BASE_SHA"; then
+            echo "::error::Synchronise Platform main into dev before proposing a pin update."
+            exit 1
           fi
 
-          git add -A
-          git diff --cached --quiet && echo "No changes to commit" && exit 0
+          # Only one pending Core pin PR at a time. Do not supersede a reviewed
+          # branch or silently leave competing, potentially stale updates open.
+          OPEN_PRS=$(gh pr list --repo "$GH_REPO" --base dev --state open --limit 1000 --json headRefName,url)
+          OTHER_PRS=$(jq -r --arg branch "$BRANCH" '.[] | select((.headRefName | startswith("automation/core-images-")) and .headRefName != $branch) | .url' <<< "$OPEN_PRS")
+          if [ -n "$OTHER_PRS" ]; then
+            echo "::error::Resolve the existing Core pin PR before proposing ${CURR_MINOR}: $OTHER_PRS"
+            exit 1
+          fi
+          EXISTING_PR=$(jq -r --arg branch "$BRANCH" '.[] | select(.headRefName == $branch) | .url' <<< "$OPEN_PRS")
 
-          git commit -m "chore(deps): pin production images to :${CURR_MINOR} (core v${VERSION}) [skip ci]
+          git commit -m "fix(deps): pin production images to :${CURR_MINOR} (core v${VERSION})"
 
-          Released from projectdavid-core @ $(date +%Y-%m-%d)
-          Platform YMLs now pin to rolling minor tag :${CURR_MINOR}.
-          Patch releases within ${CURR_MINOR}.x propagate automatically
-          on operator restart — no new platform release required.
-          All docker-compose variants updated (root + projectdavid_platform/)."
+          # Retry safely if the branch was pushed but PR creation failed.
+          # Never force-push, and never reuse a branch with unexpected content.
+          REMOTE_BRANCH=$(git ls-remote --heads origin "refs/heads/$BRANCH")
+          if [ -n "$REMOTE_BRANCH" ]; then
+            git fetch origin "refs/heads/$BRANCH"
+            if ! git merge-base --is-ancestor "$BASE_SHA" FETCH_HEAD ||
+               ! git diff --quiet HEAD FETCH_HEAD; then
+              echo "::error::Existing $BRANCH differs from the expected update; review it manually."
+              exit 1
+            fi
+          elif [ -n "$EXISTING_PR" ]; then
+            echo "::error::Existing update PR has no matching remote branch."
+            exit 1
+          else
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
 
-          git push origin main
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Existing Platform update: $EXISTING_PR"
+          else
+            gh pr create --repo "$GH_REPO" --base dev --head "$BRANCH" \
+              --title "fix(deps): pin Core production images to :${CURR_MINOR}" \
+              --body "Core v${VERSION} production images are published. Update rolling minor image pins through normal Platform CI and review. Patch releases within ${CURR_MINOR}.x require no additional Platform package release."
+          fi
